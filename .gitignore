@@ -1,0 +1,14 @@
+# 虚拟环境
+.venv/
+venv/
+
+# 日志文件
+*.log
+crypto_monitor.log
+
+# 环境变量密钥
+.env
+
+# Python缓存
+__pycache__/
+*.pyc
