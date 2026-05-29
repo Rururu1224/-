@@ -1,3 +1,4 @@
+# strategies/vd_hourly1.py
 from .base import BaseStrategy
 from .signal_helper import save_signal, send_signal_email
 import logging
@@ -15,10 +16,16 @@ class StrategyVDHourly(BaseStrategy):
         B = klines[0]
         B_time = B.timestamp
 
+        # ========== 📢 核心修改：从20秒高频表中提取当前的最新价格，替代原先的 B.close ==========
+        curr_price = await self.get_realtime_price(exchange, symbol)
+        if curr_price is None:
+            curr_price = float(B.close) # 安全兜底
+
         for i in range(1, len(klines)):
             A = klines[i]
             A_time = A.timestamp
 
+            # 排除超过24小时的老K线
             if (A_time - B_time).total_seconds() > 24 * 3600:
                 continue
 
@@ -28,10 +35,11 @@ class StrategyVDHourly(BaseStrategy):
             if virtual_drop < 1.5:
                 continue
 
-            b_close = float(B.close)
-            if b_close > a_low * 0.92:
+            # 📢 核心判断：20秒实时价格是否比 A.low 还要低 8%？
+            if curr_price > a_low * 0.92:
                 continue
 
+            # 往下寻找 A 线前 6 小时内是否有跌幅 >= 2% 的阴线（形态维持不变）
             found = False
             for j in range(i + 1, len(klines)):
                 j_time = klines[j].timestamp
@@ -46,16 +54,17 @@ class StrategyVDHourly(BaseStrategy):
             if not found:
                 continue
 
+            # 验证上次触发价
             last_price = await self.get_last_trigger_price(exchange, symbol)
             if last_price is not None:
-                if b_close > last_price * 0.98:
+                if curr_price > last_price * 0.98:
                     continue
 
-            # ========== 📢 核心修改：策略触发，执行持久化记录和邮件通知 ==========
+            # ========== 执行持久化记录和邮件通知 ==========
             try:
-                await save_signal(exchange, symbol, self.name, b_close)
-                await send_signal_email(exchange, symbol, self.name, b_close)
-                logger.info(f" 策略触发成功 [{self.name}] -> {exchange} {symbol} 价格: {b_close}，已发送邮件及存库")
+                await save_signal(exchange, symbol, self.name, curr_price)
+                await send_signal_email(exchange, symbol, self.name, curr_price)
+                logger.info(f" 策略触发成功 [{self.name}] -> {exchange} {symbol} 20s即时价格: {curr_price}，已发送邮件及存库")
             except Exception as e:
                 logger.error(f" 策略 [{self.name}] 触发后发送邮件或存库失败: {e}")
 

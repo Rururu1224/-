@@ -63,13 +63,13 @@ async def create_tables():
 
     # 📢 追加到 database.py 最底部
 
-    class RealtimePrice(Base):
-        __tablename__ = "realtime_price"
+class RealtimePrice(Base):
+    __tablename__ = "realtime_price"
 
-        id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-        exchange: Mapped[str] = mapped_column(String(30), index=True)
-        symbol: Mapped[str] = mapped_column(String(30), index=True)
-        # 使用 Numeric(18, 8) 确保完美支持所有小币种的精度
-        price: Mapped[float] = mapped_column(Numeric(18, 8))
-        # 记录精确到秒的带时区时间戳
-        timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    exchange: Mapped[str] = mapped_column(String(30), index=True)
+    symbol: Mapped[str] = mapped_column(String(30), index=True)
+    # 使用 Numeric(18, 8) 确保完美支持所有小币种的精度
+    price: Mapped[float] = mapped_column(Numeric(18, 8))
+    # 记录精确到秒的带时区时间戳
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

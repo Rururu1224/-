@@ -1,9 +1,8 @@
 from sqlalchemy.future import select
-from sqlalchemy.exc import SQLAlchemyError  # 关键：捕获数据库异常
-from database import AsyncSessionLocal, KlineData, StrategySignal
+from sqlalchemy.exc import SQLAlchemyError
+from database import AsyncSessionLocal, KlineData, StrategySignal, RealtimePrice # 📢 核心引入 RealtimePrice 模型
 from datetime import datetime, timedelta
 from typing import List, Optional, Union
-
 
 def calc_virtual_drop(o, l):
     return (o - l) / o * 100 if o != 0 else 0
@@ -25,18 +24,38 @@ class BaseStrategy:
                     .where(
                         KlineData.exchange == exchange,
                         KlineData.symbol == symbol,
-                        KlineData.timeframe == str(timeframe)  # 解决类型不匹配
+                        KlineData.timeframe == str(timeframe)
                     )
                     .order_by(KlineData.timestamp.desc())
                     .limit(limit)
                 )
-                return res.scalars().all() or []  # 兜底空列表
+                return res.scalars().all() or []
         except SQLAlchemyError as e:
             print(f"[DB ERROR] get_klines: {exchange} {symbol} {timeframe} - {str(e)}")
-            return []  # 数据库出错返回空，不崩
+            return []
         except Exception as e:
             print(f"[UNK ERROR] get_klines: {str(e)}")
             return []
+
+    # ======================== 📢 核心追加：获取20秒最新实时价格 ========================
+    async def get_realtime_price(self, exchange: str, symbol: str) -> Optional[float]:
+        """从 20s 实时数据表中获取该币种最新的一个报价"""
+        try:
+            async with AsyncSessionLocal() as sess:
+                res = await sess.execute(
+                    select(RealtimePrice.price)
+                    .where(
+                        RealtimePrice.exchange == exchange,
+                        RealtimePrice.symbol == symbol
+                    )
+                    .order_by(RealtimePrice.timestamp.desc()) # 严格按时间倒序，拿最新的一条
+                    .limit(1)
+                )
+                price = res.scalar_one_or_none()
+                return float(price) if price is not None else None
+        except Exception as e:
+            print(f"[DB ERROR] get_realtime_price: {exchange} {symbol} - {str(e)}")
+            return None
 
     async def get_last_trigger_price(
         self, exchange: str, symbol: str
