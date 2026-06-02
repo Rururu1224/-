@@ -156,7 +156,44 @@ async def realtime_price_job():
         await asyncio.sleep(max(0.1, 20.0 - elapsed))
 
 
-# ======================== 定时任务调度 ========================
+# ======================== 任务 3：整点报告 ========================
+async def hourly_report_job():
+    logging.info("开始执行小时级报告任务")
+    try:
+        hourly_content = await build_hourly_email_content()
+        send_email_report("🔔 虚拟货币小时级涨跌报告", hourly_content)
+        logging.info("✅ 小时级报告邮件发送成功")
+    except Exception as e:
+        logging.error(f"❌ 小时级报告邮件发送失败：{str(e)}", exc_info=True)
+
+
+# ======================== 💡 任务 4 (新增)：自动清理 2 天前的数据 ========================
+async def auto_clean_old_data_job():
+    logging.info("🧹 开始执行数据库清理任务 → 删除 2 天前的数据")
+    try:
+        # 1. 计算 2 天前的时间边界（UTC时间）
+        two_days_ago = datetime.utcnow() - timedelta(days=2)
+
+        async with AsyncSessionLocal() as sess:
+            # 2. 清理 20秒高频价格表（RealtimePrice）
+            # 注：如果你的 timestamp 字段在数据库中存的是秒级数字时间戳(float/int)，需要改成：
+            # .where(RealtimePrice.timestamp < two_days_ago.timestamp())
+            stmt_price = delete(RealtimePrice).where(RealtimePrice.timestamp < two_days_ago)
+            res_price = await sess.execute(stmt_price)
+
+            # 3. 清理策略触发历史信号表（StrategySignal）
+            # 注：此处判定依赖于你的模型中字段名叫 `triggered_at`。如果是秒级数字时间戳请进行同上转换。
+            stmt_signal = delete(StrategySignal).where(StrategySignal.triggered_at < two_days_ago)
+            res_signal = await sess.execute(stmt_signal)
+
+            await sess.commit()
+            logging.info(f"✅ 自动清理完成！成功剔除了 2 天之前的历史流水与策略信号。")
+
+    except Exception as e:
+        logging.error(f"❌ 自动清理历史数据失败：{str(e)}", exc_info=True)
+
+
+# ======================== 定时任务调度配置 ========================
 def start_scheduler(interval_minutes: int = 5):
     scheduler = AsyncIOScheduler()
     scheduler.add_job(
