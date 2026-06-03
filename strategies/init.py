@@ -1,9 +1,8 @@
 # strategies/__init__.py
-from .base import BaseStrategy
+from strategies.base import BaseStrategy
 from .drop_30d2 import StrategyDrop30d
 from .extreme_drop_20d3 import StrategyExtremeDrop20d
 from .hh457 import StrategyHH457
-from .tesy_strategy import StrategyTestTrigger
 from .vd_abpre import StrategyVDABPre
 from .vd_abc98 import StrategyVDABC98
 from .abcd28 import StrategyABCD28
@@ -20,7 +19,6 @@ ALL_STRATEGIES = [
     StrategyVDHourly(),
     StrategyDrop30d(),
     StrategyExtremeDrop20d(),
-    StrategyTestTrigger()
 ]
 
 async def run_all_strategies(exchange: str, symbol: str):
