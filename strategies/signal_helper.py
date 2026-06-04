@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import asyncio
 from config import Config
 
+
 async def save_signal(exchange: str, symbol: str, strategy_name: str, price: float):
     """保存信号入库"""
     try:
@@ -13,37 +14,81 @@ async def save_signal(exchange: str, symbol: str, strategy_name: str, price: flo
                 symbol=symbol,
                 strategy_name=strategy_name,
                 price=price,
-                create_time=datetime.now(timezone.utc)
+                triggered_at=datetime.now(timezone.utc)  # 保持与main模型一致
             )
             session.add(signal)
             await session.commit()
     except Exception:
         pass
 
+
+def get_strategy_details(strategy_name: str, price: float):
+    """根据策略名称，静态或动态生成优雅的策略描述与满足条件的数据快照"""
+    if strategy_name == "vd_hourly":
+        return {
+            "desc": "<b>[策略一] 小时级超跌突变信号</b><br>监控1小时周期，寻找在24小时内突发剧烈下挫，且前置6小时内有大幅阴线洗盘的标的。",
+            "conditions": f"① 1H周期A线虚降 ≥ 1.5%<br>② 当前B线价格已触及A线最低价的92% (当前价: {price})<br>③ A线前6H内存在跌幅 ≥ 2%的洗盘线<br>④ AB相隔 ≤ 24H<br>⑤ 当前价较上一次触发复利下跌 ≥ 2%"
+        }
+    elif strategy_name == "drop_30d":
+        return {
+            "desc": "<b>[策略二] 30日极端跌幅探底</b><br>监控日线周期，捕捉在30天历史低位附近，单日或双日连续发生极端暴跌（≥30%）的归边标的。",
+            "conditions": f"① 当前价格已跌破或等于最近30天内的最低点<br>② 满足今日跌幅 ≥ 30% 或 [今日+昨日] 累计跌幅 ≥ 30%<br>③ 当前价较上一次触发复利下跌 ≥ 2% (当前价: {price})"
+        }
+    elif strategy_name == "extreme_drop_20d":
+        return {
+            "desc": "<b>[策略三] 20日极限连跌破位</b><br>监控日线周期，寻找处于20日价格冰点，且在过去5天内发生过AB双日连续大阴线暴跌（累计≥27%）的破位标的。",
+            "conditions": f"① 当前价格 ≤ 最近20天内的价格极小值<br>② 今日跌幅 ≥ 10%<br>③ 过去5天内曾出现连续2天暴跌且双日跌幅和 ≥ 27%<br>④ 当前价较上一次触发复利下跌 ≥ 2% (当前价: {price})"
+        }
+    else:
+        return {
+            "desc": f"量化自定义检测策略: {strategy_name}",
+            "conditions": f"当前价格 ({price}) 满足既定数学模型指标。"
+        }
+
+
 async def send_signal_email(exchange: str, symbol: str, strategy_name: str, price: float):
-    """
-    策略邮件：交易所、币种、策略事件名称、触发价格、北京时间
-    """
-    now_cn = datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC+8")
-    subject = f"⚠️策略触发通知：{strategy_name} | {symbol}@{exchange}"
+    """单策略独立触发时发送的精美 HTML 邮件通知"""
+    now_cn = datetime.now().strftime("%Y-%m-%d %H:%M:%S 北京时间")
+    details = get_strategy_details(strategy_name, price)
+
+    subject = f"🚨【量化报警】{strategy_name} | {symbol} @ {exchange.upper()}"
 
     html_content = f"""
-<div style="background:#5966dd;padding:14px;text-align:center;color:#fff;font-size:22px;border-radius:10px;">
-策略信号通知（多策略）
-</div>
-<p>触发时间：{now_cn}</p>
+    <div style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e5e7eb; border-radius: 12px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.05);">
+        <div style="background: linear-gradient(135deg, #ef4444 0%, #b91c1c 100%); padding: 16px; text-align: center; color: #ffffff; font-size: 22px; font-weight: bold; border-radius: 8px 8px 0 0;">
+            ⚠️ 量化策略实时买卖预警
+        </div>
+        <div style="padding: 20px; background-color: #fafafa;">
+            <p style="color: #6b7280; font-size: 13px; margin-bottom: 20px;">⏱️ 触发时间：{now_cn}</p>
 
-<h3>📌触发事件：{strategy_name}</h3>
-<ul style="font-size:16px;line-height:2;">
-    <li>交易所：{exchange}</li>
-    <li>交易币种：{symbol}</li>
-    <li>触发现价：${price:.6f}</li>
-</ul>
-"""
-    # 发送至策略专属邮箱
-    await asyncio.to_thread(send_email_report, subject, html_content, to_emails=Config.TO_EMAIL_STRATEGY)
+            <table style="width: 100%; border-collapse: collapse; margin-bottom: 20px; background: #ffffff; border-radius: 6px; overflow: hidden; border: 1px solid #e5e7eb;">
+                <tr style="background-color: #f3f4f6;"><th style="padding: 12px; text-align: left; font-size: 14px; color: #374151; width: 35%;">核心要素</th><th style="padding: 12px; text-align: left; font-size: 14px; color: #374151;">监控快照</th></tr>
+                <tr><td style="padding: 12px; border-bottom: 1px solid #e5e7eb; font-weight: bold; color: #4b5563;">交易币种</td><td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #111827; font-size: 16px; font-weight: bold; color: #dc2626;">{symbol}</td></tr>
+                <tr><td style="padding: 12px; border-bottom: 1px solid #e5e7eb; font-weight: bold; color: #4b5563;">所属交易所</td><td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #111827; text-transform: uppercase;">{exchange}</td></tr>
+                <tr><td style="padding: 12px; border-bottom: 1px solid #e5e7eb; font-weight: bold; color: #4b5563;">当前监控价</td><td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #059669; font-size: 16px; font-weight: bold;">{price}</td></tr>
+            </table>
 
-async def save_and_send_signal(exchange: str, symbol: str, strategy_name: str, price: float):
-    """统一入口：存库+发邮件"""
-    await save_signal(exchange, symbol, strategy_name, price)
-    await send_signal_email(exchange, symbol, strategy_name, price)
+            <div style="background: #ffffff; padding: 15px; border-radius: 6px; border-left: 4px solid #3b82f6; margin-bottom: 15px; border: 1px solid #e5e7eb; border-left: 4px solid #3b82f6;">
+                <h4 style="margin: 0 0 8px 0; color: #1d4ed8; font-size: 15px;">📜 策略描述</h4>
+                <p style="margin: 0; color: #374151; font-size: 13px; line-height: 1.5;">{details['desc']}</p>
+            </div>
+
+            <div style="background: #ffffff; padding: 15px; border-radius: 6px; border-left: 4px solid #10b981; border: 1px solid #e5e7eb; border-left: 4px solid #10b981;">
+                <h4 style="margin: 0 0 8px 0; color: #047857; font-size: 15px;">✅ 满足条件的数据指标</h4>
+                <p style="margin: 0; color: #374151; font-size: 13px; line-height: 1.6;">{details['conditions']}</p>
+            </div>
+        </div>
+        <div style="text-align: center; padding: 12px; color: #9ca3af; font-size: 12px; background: #f3f4f6; border-radius: 0 0 8px 8px;">
+            本邮件由自动量化系统发出，请及时回测行情。
+        </div>
+    </div>
+    """
+    emails = getattr(Config, "TO_EMAIL_STRATEGY", [])
+    if isinstance(emails, list):
+        to_emails = [str(e).strip() for e in emails if str(e).strip()]
+    elif isinstance(emails, str):
+        to_emails = [e.strip() for e in emails.split(",") if e.strip()]
+    else:
+        to_emails = [str(emails).strip()] if emails else []
+
+    send_email_report(subject, html_content, to_emails=to_emails)

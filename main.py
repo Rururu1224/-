@@ -1,17 +1,16 @@
 import asyncio
 import logging
 from logging.handlers import RotatingFileHandler
-from datetime import datetime, timedelta  # 💡 新增：用于计算时间差
-from sqlalchemy import delete  # 💡 新增：用于构建删除语句
+from datetime import datetime, timedelta
+from sqlalchemy import delete
 
-# 从你的 database 模块中引入 StrategySignal（信号表模型）
+# 从你的 database 模块中引入模型和基础组件
 from database import AsyncSessionLocal, create_tables, KlineData, RealtimePrice, StrategySignal
 from crawler import CryptoCrawler
 from config import Config
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy.dialects.postgresql import insert
 from email_sender import send_email_report
-from data_stat import get_rise_top3, get_fall_top3, build_mail_content
 from hour import build_hourly_email_content
 
 # 确保路径正确
@@ -35,161 +34,181 @@ file_handler = RotatingFileHandler(
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
-    handlers=[
-        file_handler,
-        logging.StreamHandler()
-    ]
+    handlers=[file_handler, logging.StreamHandler()]
 )
 
-crawler = CryptoCrawler()
+# 🌟 全局唯一化 Crawler 实例，防止频繁建立/销毁连结导致网络握手失败
+crawler_instance = CryptoCrawler()
 
 
-# ======================== 📢 核心追加：获取20秒最新实时价格并写入数据库 ========================
+def get_hourly_to_emails():
+    """安全读取整点大盘报表的收件人列表"""
+    emails = getattr(Config, "TO_EMAIL_HOURLY", [])
+    if isinstance(emails, list):
+        return [str(e).strip() for e in emails if str(e).strip()]
+    return [e.strip() for e in str(emails).split(",") if e.strip()]
+
+
+# ======================== 任务 1：5分钟K线爬取 ========================
+async def job():
+    logging.info("开始执行任务 → 爬取并同步K线数据...")
+    if not crawler_instance.exchanges:
+        await crawler_instance.init_exchanges()
+
+    all_tasks = []
+    for ex in Config.EXCHANGES:
+        symbols = Config.SYMBOLS.get(ex, [])
+        for symbol in symbols:
+            for tf in Config.TIMEFRAMES:
+                all_tasks.append((ex, symbol, tf))
+
+    all_data = []
+    batch_size = 20
+    for i in range(0, len(all_tasks), batch_size):
+        batch = all_tasks[i:i + batch_size]
+        sub_tasks = [crawler_instance.fetch_kline(ex, symbol, tf, Config.LIMIT) for ex, symbol, tf in batch]
+        results = await asyncio.gather(*sub_tasks, return_exceptions=True)
+        for res in results:
+            if res and isinstance(res, list):
+                all_data.append(res)
+        await asyncio.sleep(0.2)
+
+    kline_list = []
+    for data in all_data:
+        kline_list.extend(data)
+
+    if not kline_list:
+        logging.warning("❌ 本轮未同步到任何有效K线数据")
+        return
+
+    try:
+        async with AsyncSessionLocal() as sess:
+            for item in kline_list:
+                stmt = insert(KlineData).values({
+                    "exchange": item["exchange"],
+                    "symbol": item["symbol"],
+                    "timestamp": item["timestamp"],
+                    "open": item["open"],
+                    "high": item["high"],
+                    "low": item["low"],
+                    "close": item["close"],
+                    "change_percent": item["change_percent"],
+                    "timeframe": item["timeframe"],
+                })
+                upsert_stmt = stmt.on_conflict_do_update(
+                    constraint="uix_kline_unique",  # 使用数据库预设的唯一约束名称
+                    set_={
+                        "open": stmt.excluded.open,
+                        "high": stmt.excluded.high,
+                        "low": stmt.excluded.low,
+                        "close": stmt.excluded.close,
+                        "change_percent": stmt.excluded.change_percent
+                    }
+                )
+                await sess.execute(upsert_stmt)
+            await sess.commit()
+        logging.info(f"✅ K线历史主数据入库对齐完成：{len(kline_list)} 条")
+    except Exception as e:
+        logging.error(f"❌ K线同步入库发生严重故障: {str(e)}", exc_info=True)
+
+
+# ======================== 任务 2：20秒高频价格监控及策略扫描 ========================
 async def realtime_price_job():
-    async with AsyncSessionLocal() as sess:
-        for ex_id in Config.EXCHANGES:
-            symbols = Config.SYMBOLS.get(ex_id, [])
-            for symbol in symbols:
-                try:
-                    res = await crawler.fetch_realtime_price(ex_id, symbol)
-                    if res:
+    logging.info("🚀 20秒高频实时价格监控及策略秒级扫描协程已独立启动")
+    if not crawler_instance.exchanges:
+        await crawler_instance.init_exchanges()
+
+    while True:
+        start_time = asyncio.get_event_loop().time()
+        try:
+            all_symbols = []
+            for ex in Config.EXCHANGES:
+                for symbol in Config.SYMBOLS.get(ex, []):
+                    all_symbols.append((ex, symbol))
+
+            results = []
+            batch_size = 30
+            for i in range(0, len(all_symbols), batch_size):
+                batch = all_symbols[i:i + batch_size]
+                sub_tasks = [crawler_instance.fetch_realtime_price(ex, symbol) for ex, symbol in batch]
+                batch_res = await asyncio.gather(*sub_tasks, return_exceptions=True)
+                for br in batch_res:
+                    if br and isinstance(br, dict):
+                        results.append(br)
+                await asyncio.sleep(0.1)
+
+            # 🌟 核心调优：采用 Upsert 覆盖机制写入实时价，防止几百万流水撑爆 PostgreSQL 导致查询卡死
+            if results:
+                async with AsyncSessionLocal() as sess:
+                    for res in results:
                         stmt = insert(RealtimePrice).values(
                             exchange=res["exchange"],
                             symbol=res["symbol"],
                             price=res["price"],
                             timestamp=res["timestamp"]
-                        ).on_conflict_do_update(
-                            index_elements=["exchange", "symbol"],
-                            set_={"price": res["price"], "timestamp": res["timestamp"]}
                         )
-                        await sess.execute(stmt)
-                except Exception as e:
-                    pass
-        await sess.commit()
-
-
-async def start_realtime_loop():
-    await crawler.init_exchanges()
-    logging.info("🚀 20秒高频实时价格监控引擎已启动...")
-    while True:
-        try:
-            await realtime_price_job()
-        except Exception as e:
-            logging.error(f"❌ 实时价格轮询异常: {e}")
-        await asyncio.sleep(20)
-
-
-# ======================== 核心定时任务 ========================
-async def job():
-    logging.info("--------------------------------------------------")
-    logging.info("🔄 开始执行定时任务：抓取K线数据并检测信号...")
-
-    if not crawler.exchanges:
-        await crawler.init_exchanges()
-
-    all_signals = []
-
-    # 1. 抓取并保存数据
-    async with AsyncSessionLocal() as sess:
-        for ex_id in Config.EXCHANGES:
-            symbols = Config.SYMBOLS.get(ex_id, [])
-            for tf in Config.TIMEFRAMES:
-                for symbol in symbols:
-                    klines = await crawler.fetch_kline(ex_id, symbol, tf, Config.LIMIT)
-                    if not klines:
-                        continue
-
-                    for kl in klines:
-                        stmt = insert(KlineData).values(
-                            exchange=kl["exchange"],
-                            symbol=kl["symbol"],
-                            timestamp=kl["timestamp"],
-                            open=kl["open"],
-                            high=kl["high"],
-                            low=kl["low"],
-                            close=kl["close"],
-                            change_percent=kl["change_percent"],
-                            timeframe=kl["timeframe"]
-                        ).on_conflict_do_update(
-                            constraint="uix_kline_unique",
+                        upsert_price = stmt.on_conflict_do_update(
+                            index_elements=["exchange", "symbol"],
                             set_={
-                                "open": kl["open"],
-                                "high": kl["high"],
-                                "low": kl["low"],
-                                "close": kl["close"],
-                                "change_percent": kl["change_percent"]
+                                "price": stmt.excluded.price,
+                                "timestamp": stmt.excluded.timestamp
                             }
                         )
-                        await sess.execute(stmt)
-        await sess.commit()
-    logging.info("✅ 历史K线数据同步成功")
+                        await sess.execute(upsert_price)
+                    await sess.commit()
 
-    # 2. 运行所有策略检测
-    for ex_id in Config.EXCHANGES:
-        symbols = Config.SYMBOLS.get(ex_id, [])
-        for symbol in symbols:
-            try:
-                signals = await run_all_strategies(ex_id, symbol)
-                if signals:
-                    all_signals.extend(signals)
-            except Exception as e:
-                logging.error(f"❌ 运行 {ex_id} - {symbol} 的策略时出错: {str(e)}", exc_info=True)
+            # 🌟 0延迟发信精髓：实时价格刷完，当场紧接着触发具体的策略文件检测！
+            for ex in Config.EXCHANGES:
+                for symbol in Config.SYMBOLS.get(ex, []):
+                    try:
+                        # 只要当前币种在策略文件中符合5大条件，策略底层会在当场【立刻单独发送】高颜值的HTML邮件！
+                        hits = await run_all_strategies(ex, symbol)
+                        if hits:
+                            logging.info(f"🔥【策略触发捕捉成功】{ex} | {symbol} | {hits}")
+                    except Exception as e:
+                        logging.error(f"❌ 高频实时策略逻辑执行异常 {ex} {symbol}：{str(e)}")
 
-    # 3. 存储并发送报警邮件
-    if all_signals:
-        logging.info(f"🎯 本轮共触发 {len(all_signals)} 个策略信号！开始处理...")
-        async with AsyncSessionLocal() as sess:
-            for sig in all_signals:
-                sess.add(StrategySignal(
-                    exchange=sig["exchange"],
-                    symbol=sig["symbol"],
-                    strategy_name=sig["strategy_name"],
-                    price=sig["price"],
-                    triggered_at=sig["triggered_at"]
-                ))
-            await sess.commit()
+        except Exception as e:
+            logging.error(f"❌ 高频实时循环扫描出现故障: {e}", exc_info=True)
 
-        mail_body = "💡 【策略报警触发通知】\n\n"
-        for s in all_signals:
-            mail_body += f"🚨 交易所: {s['exchange']} | 币种: {s['symbol']} | 策略: {s['strategy_name']} | 触发价格: {s['price']} | 时间: {s['triggered_at'].strftime('%Y-%m-%d %H:%M:%S')}\n"
-
-        to_emails = [e.strip() for e in Config.TO_EMAIL_STRATEGY.split(",") if e.strip()]
-        send_email_report("🚨 量化策略实时买卖信号预警", mail_body, to_emails=to_emails)
-    else:
-        logging.info("🔍 本轮扫描结束，未发现满足条件的策略信号。")
+        elapsed = asyncio.get_event_loop().time() - start_time
+        await asyncio.sleep(max(0.1, 20.0 - elapsed))
 
 
-# ======================== 核心任务 3：整点大盘涨跌幅汇总报告 ========================
+# ======================== 任务 3：整点报告（带30s并发避让机制） ========================
 async def hourly_report_job():
-    """每个整点准时触发，但在内部先延迟30秒，确保爬虫已经将数据存入数据库"""
     logging.info("⏰ 收到整点大盘报表触发信号，开始等待 30 秒以错开爬虫并发...")
-
-    # 🌟【核心修复】整点触发后延迟 30 秒再查询，保证 00 分的爬虫任务已经完成最新整点数据写入
     await asyncio.sleep(30)
 
     logging.info("⏰ 延迟等待结束，开始构建整点大盘多周期数据报表...")
     try:
-        html_content = await build_hourly_email_content()
-        to_emails = [e.strip() for e in Config.TO_EMAIL_HOURLY.split(",") if e.strip()]
-        send_email_report("📊 小时级涨跌幅报告", html_content, to_emails=to_emails)
-        logging.info("✅ 整点大盘报表邮件发送成功")
+        hourly_content = await build_hourly_email_content()
+        to_emails = get_hourly_to_emails()
+        send_email_report("🔔 虚拟货币小时级涨跌报告", hourly_content, to_emails=to_emails)
+        logging.info("✅ 小时级报告邮件分发成功")
     except Exception as e:
-        logging.error(f"❌ 构建或发送整点数据报告遭遇错误: {str(e)}", exc_info=True)
+        logging.error(f"❌ 小时级大盘邮件构建或发送失败：{str(e)}", exc_info=True)
 
 
-# ======================== 核心任务 4：自动清理历史过期数据 ========================
+# ======================== 任务 4：数据维护清理逻辑 ========================
 async def auto_clean_old_data_job():
-    """每天凌晨 3:00 自动清理 7 天前累积的过期 K 线数据，保持数据库轻量高效"""
-    logging.info("🧹 正在启动每日例行数据清理任务...")
+    logging.info("🧹 开始清理数据库历史沉淀 → 剔除 2 天前的旧流水记录")
     try:
-        seven_days_ago = datetime.utcnow() - timedelta(days=7)
+        two_days_ago = datetime.utcnow() - timedelta(days=2)
+
         async with AsyncSessionLocal() as sess:
-            stmt = delete(KlineData).where(KlineData.timestamp < seven_days_ago)
-            result = await sess.execute(stmt)
+            # 清理 20秒价格表的旧记录（已改写为 Upsert 覆盖后，此项主要清除之前未优化前的残存数据）
+            stmt_price = delete(RealtimePrice).where(RealtimePrice.timestamp < two_days_ago)
+            await sess.execute(stmt_price)
+
+            # 清理策略触发历史信号表（StrategySignal）
+            stmt_signal = delete(StrategySignal).where(StrategySignal.triggered_at < two_days_ago)
+            await sess.execute(stmt_signal)
+
             await sess.commit()
-            logging.info(f"✅ 历史数据清理完毕，成功移除 {result.rowcount} 条 7 天前的旧 K 线记录")
+            logging.info(f"✅ 自动维护清理完成！旧的记录已成功删除。")
     except Exception as e:
-        logging.error(f"❌ 自动清理历史数据失败：{str(e)}", exc_info=True)
+        logging.error(f"❌ 数据库自动清理维护作业失败：{str(e)}", exc_info=True)
 
 
 # ======================== 定时任务调度配置 ========================
@@ -202,8 +221,6 @@ def start_scheduler(interval_minutes: int = 5):
         misfire_grace_time=300,
         max_instances=1
     )
-
-    # 保持配置为整点 minute="0" 触发，具体的延迟交由 job 内部的 sleep 异步挂起处理
     scheduler.add_job(
         hourly_report_job,
         "cron",
@@ -211,8 +228,6 @@ def start_scheduler(interval_minutes: int = 5):
         misfire_grace_time=300,
         max_instances=1
     )
-
-    # 每天凌晨 3:00 自动跑一次清理任务
     scheduler.add_job(
         auto_clean_old_data_job,
         "cron",
@@ -223,29 +238,32 @@ def start_scheduler(interval_minutes: int = 5):
     )
 
     scheduler.start()
-    logging.info(
-        f"✅ 定时任务已启动：每 {interval_minutes} 分钟执行常规任务，每整点（内部延迟30s）执行小时报告，每日03:00执行数据清理")
+    logging.info(f"✅ APScheduler 定时引擎启动成功：K线频率为 {interval_minutes}分钟/次，大盘整点报告已对齐。")
 
 
 def validate_config():
     for ex in Config.EXCHANGES:
         if ex not in Config.SYMBOLS:
-            raise Exception(f"配置错误: 启用了交易所 '{ex}' 但未在 Config.SYMBOLS 中定义其币种列表")
+            raise Exception(f"配置验证错误: 启用了交易所 '{ex}' 但未在其对应的 SYMBOLS 中设定需要监控的品种")
 
 
-# ======================== 异步入口 ========================
+# ======================== 主入口程序 ========================
 async def main():
-    logging.info("==================================================")
-    logging.info("🎯 正在启动虚拟货币量化行情监控系统...")
-
     validate_config()
     await create_tables()
-    start_scheduler(interval_minutes=5)
-    await start_realtime_loop()
+    start_scheduler(5)
+
+    # 将 20 秒高频抓取与扫描任务独立挂载至后台任务协程中运行
+    asyncio.create_task(realtime_price_job())
+
+    while True:
+        await asyncio.sleep(3600)
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
-        logging.info("⏹️ 系统已正常退出。")
+    except KeyboardInterrupt:
+        logging.info("程序已被用户手动终止退出。")
+    except Exception as e:
+        logging.critical(f"主运行程序发生致命崩溃：{e}", exc_info=True)
