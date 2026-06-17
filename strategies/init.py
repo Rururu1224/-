@@ -7,7 +7,7 @@ from .vd_abpre import StrategyVDABPre
 from .vd_abc98 import StrategyVDABC98
 from .abcd28 import StrategyABCD28
 from .vd_abc4h import StrategyVDABC4H
-from .vd_hourly1 import StrategyVDHourly
+from .vd_hourly1 import VdHourlyStrategy
 
 # 所有策略列表
 ALL_STRATEGIES = [
@@ -16,8 +16,9 @@ ALL_STRATEGIES = [
     StrategyVDABC98(),
     StrategyABCD28(),
     StrategyVDABC4H(),
-    StrategyVDHourly(),
+    VdHourlyStrategy(),
     StrategyDrop30d(),
+
     StrategyExtremeDrop20d(),
 ]
 

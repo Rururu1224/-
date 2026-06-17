@@ -1,3 +1,4 @@
+# strategies/signal_helper.py
 from database import AsyncSessionLocal, StrategySignal
 from email_sender import send_email_report
 from datetime import datetime, timezone
@@ -22,12 +23,23 @@ async def save_signal(exchange: str, symbol: str, strategy_name: str, price: flo
         pass
 
 
-def get_strategy_details(strategy_name: str, price: float):
+def get_strategy_details(strategy_name: str, price: float, strategy_details: dict = None):
     """根据策略名称，静态或动态生成优雅的策略描述与满足条件的数据快照"""
+    # 默认空字典避免KeyError
+    details = strategy_details or {}
+
     if strategy_name == "vd_hourly":
         return {
             "desc": "<b>[策略一] 小时级超跌突变信号</b><br>监控1小时周期，寻找在24小时内突发剧烈下挫，且前置6小时内有大幅阴线洗盘的标的。",
-            "conditions": f"① 1H周期A线虚降 ≥ 1.5%<br>② 当前B线价格已触及A线最低价的92% (当前价: {price})<br>③ A线前6H内存在跌幅 ≥ 2%的洗盘线<br>④ AB相隔 ≤ 24H<br>⑤ 当前价较上一次触发复利下跌 ≥ 2%"
+            "conditions": f"""
+① 1H周期A线虚降：{details.get('drop_a', 0)}% (≥1.5%)<br>
+② A点最低价：{details.get('a_low', 0)}，A最低价97%：{details.get('a_low_97', 0)}<br>
+③ 当前B价：{details.get('current_price_b', 0)} (≤A最低价97%: {details.get('a_low_97', 0)})<br>
+④ 近4h最低价：{details.get('lowest_4h', 0)} (B价≤该值)<br>
+⑤ E点跌幅：{details.get('e_drop', 0)}% (≥2%)，E收盘价：{details.get('e_close', 0)} (≤A收盘价：{details.get('a_close', 0)})<br>
+⑥ A-B时间差：{details.get('a_b_hours_diff', 0)}小时 (≤24小时)<br>
+⑦ 上一次触发价格：{details.get('last_trigger_price', 0)}，其98%：{details.get('last_trigger_98', 0)} (当前价≤该值)
+            """
         }
     elif strategy_name == "drop_30d":
         return {
@@ -46,13 +58,14 @@ def get_strategy_details(strategy_name: str, price: float):
         }
 
 
-async def send_signal_email(exchange: str, symbol: str, strategy_name: str, price: float):
+# 改动1：新增可选参数 strategy_details: dict = None，兼容新旧调用
+async def send_signal_email(exchange: str, symbol: str, strategy_name: str, price: float, strategy_details: dict = None):
     """单策略独立触发时发送的精美 HTML 邮件通知"""
     now_cn = datetime.now().strftime("%Y-%m-%d %H:%M:%S 北京时间")
-    details = get_strategy_details(strategy_name, price)
+    # 改动2：把参数传入解析函数
+    details = get_strategy_details(strategy_name, price, strategy_details)
 
     subject = f"🚨【量化报警】{strategy_name} | {symbol} @ {exchange.upper()}"
-
     html_content = f"""
     <div style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e5e7eb; border-radius: 12px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.05);">
         <div style="background: linear-gradient(135deg, #ef4444 0%, #b91c1c 100%); padding: 16px; text-align: center; color: #ffffff; font-size: 22px; font-weight: bold; border-radius: 8px 8px 0 0;">
@@ -60,19 +73,16 @@ async def send_signal_email(exchange: str, symbol: str, strategy_name: str, pric
         </div>
         <div style="padding: 20px; background-color: #fafafa;">
             <p style="color: #6b7280; font-size: 13px; margin-bottom: 20px;">⏱️ 触发时间：{now_cn}</p>
-
             <table style="width: 100%; border-collapse: collapse; margin-bottom: 20px; background: #ffffff; border-radius: 6px; overflow: hidden; border: 1px solid #e5e7eb;">
                 <tr style="background-color: #f3f4f6;"><th style="padding: 12px; text-align: left; font-size: 14px; color: #374151; width: 35%;">核心要素</th><th style="padding: 12px; text-align: left; font-size: 14px; color: #374151;">监控快照</th></tr>
                 <tr><td style="padding: 12px; border-bottom: 1px solid #e5e7eb; font-weight: bold; color: #4b5563;">交易币种</td><td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #111827; font-size: 16px; font-weight: bold; color: #dc2626;">{symbol}</td></tr>
                 <tr><td style="padding: 12px; border-bottom: 1px solid #e5e7eb; font-weight: bold; color: #4b5563;">所属交易所</td><td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #111827; text-transform: uppercase;">{exchange}</td></tr>
                 <tr><td style="padding: 12px; border-bottom: 1px solid #e5e7eb; font-weight: bold; color: #4b5563;">当前监控价</td><td style="padding: 12px; border-bottom: 1px solid #e5e7eb; color: #059669; font-size: 16px; font-weight: bold;">{price}</td></tr>
             </table>
-
             <div style="background: #ffffff; padding: 15px; border-radius: 6px; border-left: 4px solid #3b82f6; margin-bottom: 15px; border: 1px solid #e5e7eb; border-left: 4px solid #3b82f6;">
                 <h4 style="margin: 0 0 8px 0; color: #1d4ed8; font-size: 15px;">📜 策略描述</h4>
                 <p style="margin: 0; color: #374151; font-size: 13px; line-height: 1.5;">{details['desc']}</p>
             </div>
-
             <div style="background: #ffffff; padding: 15px; border-radius: 6px; border-left: 4px solid #10b981; border: 1px solid #e5e7eb; border-left: 4px solid #10b981;">
                 <h4 style="margin: 0 0 8px 0; color: #047857; font-size: 15px;">✅ 满足条件的数据指标</h4>
                 <p style="margin: 0; color: #374151; font-size: 13px; line-height: 1.6;">{details['conditions']}</p>
@@ -81,7 +91,6 @@ async def send_signal_email(exchange: str, symbol: str, strategy_name: str, pric
         <div style="text-align: center; padding: 12px; color: #9ca3af; font-size: 12px; background: #f3f4f6; border-radius: 0 0 8px 8px;">
             本邮件由自动量化系统发出，请及时回测行情。
         </div>
-    </div>
     """
     emails = getattr(Config, "TO_EMAIL_STRATEGY", [])
     if isinstance(emails, list):
@@ -90,5 +99,4 @@ async def send_signal_email(exchange: str, symbol: str, strategy_name: str, pric
         to_emails = [e.strip() for e in emails.split(",") if e.strip()]
     else:
         to_emails = [str(emails).strip()] if emails else []
-
     send_email_report(subject, html_content, to_emails=to_emails)

@@ -4,8 +4,8 @@ from database import AsyncSessionLocal, KlineData, StrategySignal, RealtimePrice
 from datetime import datetime, timedelta
 from typing import List, Optional, Union
 
-def calc_virtual_drop(o, l):
-    return (o - l) / o * 100 if o != 0 else 0
+def calc_virtual_drop(o, c, l):
+    return (c - l) / o * 100 if o != 0 else 0
 
 def calc_real_drop(o, c):
     return (c - o) / o * 100 if o != 0 else 0

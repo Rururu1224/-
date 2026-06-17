@@ -1,5 +1,4 @@
 # strategies/extreme_drop_20d3.py
-# strategies/extreme_drop_20d3.py
 from .base import BaseStrategy
 from .signal_helper import save_signal, send_signal_email
 import logging
@@ -21,34 +20,41 @@ class StrategyExtremeDrop20d(BaseStrategy):
         # 第 0 根代表当前未收盘的“今天”这根日线 K 线
         today = klines[0]
 
-
         curr_price = await self.get_realtime_price(exchange, symbol)
         if curr_price is None:
-
             curr_price = float(today.close)
 
         # ========== 🛠️ 条件 1：当前价格 <= 最近 20 天内的最小值 ==========
-
         last20 = klines[1:21]
         min20 = min(float(k.low) for k in last20)
+        # 记录20天最小值时间
+        min_20d_time = None
+        for k in last20:
+            if float(k.low) == min20:
+                min_20d_time = k.timestamp
+                break
+
         if curr_price > min20:
             return False
 
         # ========== 🛠️ 条件 2：当前每天跌幅 >= 10% ==========
-        # 核心高频计算：基于当前时刻最新的 20秒价格 计算今天的盘中实时跌幅
         today_open = float(today.open)
         today_drop = ((today_open - curr_price) / today_open) * 100
         if today_drop < 10.0:
             return False
 
         # ==========  条件 3：之前的 5 天内，存在 AB 连续跌（A+B 的跌幅 >= 27%） ==========
-        # 这里的“之前5天内”指的是今天之前的历史形态，因此从下标 1（昨天）开始往回遍历 5 天
         found_history_drop = False
+        a_drop_val = 0.0
+        b_drop_val = 0.0
+        a_time = None
+        b_time = None
+
         for i in range(1, 6):
             if i + 1 >= len(klines):
                 break
             A = klines[i + 1]  # 较早的那一天
-            B = klines[i]  # 紧接着 A 的后一天
+            B = klines[i]      # 紧接着 A 的后一天
 
             # 计算 A 的实体收盘跌幅
             open_A = float(A.open)
@@ -64,6 +70,10 @@ class StrategyExtremeDrop20d(BaseStrategy):
             if close_A < open_A and close_B < open_B:
                 if (drop_A + drop_B) >= 27.0:
                     found_history_drop = True
+                    a_drop_val = round(drop_A, 2)
+                    b_drop_val = round(drop_B, 2)
+                    a_time = A.timestamp
+                    b_time = B.timestamp
                     break
 
         if not found_history_drop:
@@ -71,14 +81,35 @@ class StrategyExtremeDrop20d(BaseStrategy):
 
         # ==========  条件 4：当前价格小于上次满足条件的 98% ==========
         last_trigger_price = await self.get_last_trigger_price(exchange, symbol)
+        last_98 = last_trigger_price * 0.98 if last_trigger_price else 0.0
         if last_trigger_price is not None:
             if curr_price > last_trigger_price * 0.98:
                 return False
 
+        # 时间格式化函数
+        def fmt_dt(dt):
+            if not dt:
+                return "无"
+            return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+        # 组装邮件展示数据
+        email_data = {
+            "min_20d_price": round(min20, 4),
+            "min_20d_time": fmt_dt(min_20d_time),
+            "today_drop": round(today_drop, 2),
+            "a_drop": a_drop_val,
+            "b_drop": b_drop_val,
+            "a_time": fmt_dt(a_time),
+            "b_time": fmt_dt(b_time),
+            "last_trigger_price": round(last_trigger_price, 4) if last_trigger_price else 0,
+            "last_98": round(last_98, 4)
+        }
+
         # ========== 4大条件全部完美通过，触发报警与记录 ==========
         try:
             await save_signal(exchange, symbol, self.name, curr_price)
-            await send_signal_email(exchange, symbol, self.name, curr_price)
+            # 追加邮件数据参数
+            await send_signal_email(exchange, symbol, self.name, curr_price, email_data)
             logger.info(
                 f" 策略触发成功 [{self.name}] -> {exchange} {symbol} 20s实时现价: {curr_price}，今日实时跌幅: {today_drop:.2f}%")
         except Exception as e:
