@@ -32,24 +32,59 @@ def get_strategy_details(strategy_name: str, price: float, strategy_details: dic
         return {
             "desc": "<b>[策略一] 小时级超跌突变信号</b><br>监控1小时周期，寻找在24小时内突发剧烈下挫，且前置6小时内有大幅阴线洗盘的标的。",
             "conditions": f"""
-① 1H周期A线虚降：{details.get('drop_a', 0)}% (≥1.5%)<br>
-② A点最低价：{details.get('a_low', 0)}，A最低价97%：{details.get('a_low_97', 0)}<br>
-③ 当前B价：{details.get('current_price_b', 0)} (≤A最低价97%: {details.get('a_low_97', 0)})<br>
-④ 近4h最低价：{details.get('lowest_4h', 0)} (B价≤该值)<br>
-⑤ E点跌幅：{details.get('e_drop', 0)}% (≥2%)，E收盘价：{details.get('e_close', 0)} (≤A收盘价：{details.get('a_close', 0)})<br>
-⑥ A-B时间差：{details.get('a_b_hours_diff', 0)}小时 (≤24小时)<br>
-⑦ 上一次触发价格：{details.get('last_trigger_price', 0)}，其98%：{details.get('last_trigger_98', 0)} (当前价≤该值)
+① A时刻：{details.get('a_time_str', '无')}<br>
+② E时刻：{details.get('e_time_str', '无')}<br>
+③ 1H周期A线虚降：{details.get('drop_a', 0)}% (≥1.5%)<br>
+④ A点最低价：{details.get('a_low', 0)}，A最低价97%：{details.get('a_low_97', 0)}<br>
+⑤ 当前B价：{details.get('current_price_b', 0)} (≤A最低价97%: {details.get('a_low_97', 0)})<br>
+⑥ 近4h最低价：{details.get('lowest_4h', 0)} (B价≤该值)<br>
+⑦ E点跌幅：{details.get('e_drop', 0)}% (≥2%)，E收盘价：{details.get('e_close', 0)} (≤A收盘价：{details.get('a_close', 0)})<br>
+⑧ A-B时间差：{details.get('a_b_hours_diff', 0)}小时 (≤24小时)<br>
+⑨ 上一次触发价格：{details.get('last_trigger_price', 0)}，其98%：{details.get('last_trigger_98', 0)} (当前价≤该值)<br>
+⑩ A前2天存在单日涨幅>10%：{details.get('two_days_over_10')}<br>
+⑪ A前4天存在单日涨幅>20%：{details.get('four_days_over_20')}
             """
         }
     elif strategy_name == "drop_30d":
         return {
-            "desc": "<b>[策略二] 30日极端跌幅探底</b><br>监控日线周期，捕捉在30天历史低位附近，单日或双日连续发生极端暴跌（≥30%）的归边标的。",
-            "conditions": f"① 当前价格已跌破或等于最近30天内的最低点<br>② 满足今日跌幅 ≥ 30% 或 [今日+昨日] 累计跌幅 ≥ 30%<br>③ 当前价较上一次触发复利下跌 ≥ 2% (当前价: {price})"
+            "desc": "<b>[策略二] 30日极端跌幅探底</b><br>监控日线周期，捕捉在30天历史低位附近，单日或双日连续发生极端暴跌的标的。",
+            "conditions": f"""
+① 最近30天最小值价格：{details.get('min_30d_price', 0)}<br>
+② 最近30天最小值出现时间：{details.get('min_30d_time', '无')}<br>
+③ 当日跌幅：{details.get('today_drop', 0)}% (单日≥30% 或 两日合计≥30%)<br>
+④ 前一日跌幅：{details.get('yesterday_drop', 0)}%<br>
+⑤ 上一次触发价格：{details.get('last_trigger_price', 0)}，其98%阈值：{details.get('last_98', 0)} (当前价≤该值)
+            """
         }
     elif strategy_name == "extreme_drop_20d":
         return {
-            "desc": "<b>[策略三] 20日极限连跌破位</b><br>监控日线周期，寻找处于20日价格冰点，且在过去5天内发生过AB双日连续大阴线暴跌（累计≥27%）的破位标的。",
-            "conditions": f"① 当前价格 ≤ 最近20天内的价格极小值<br>② 今日跌幅 ≥ 10%<br>③ 过去5天内曾出现连续2天暴跌且双日跌幅和 ≥ 27%<br>④ 当前价较上一次触发复利下跌 ≥ 2% (当前价: {price})"
+            "desc": "<b>[策略三] 20日极限连跌破位</b><br>监控日线周期，处于20日价格冰点，且5天内出现连续两日大幅下跌。",
+            "conditions": f"""
+① 最近20天最小值价格：{details.get('min_20d_price', 0)}<br>
+② 最近20天最小值出现时间：{details.get('min_20d_time', '无')}<br>
+③ 当日跌幅：{details.get('today_drop', 0)}% (≥10%)<br>
+④ 近5天连续下跌A线时间：{details.get('a_time', '无')}，A跌幅：{details.get('a_drop', 0)}%<br>
+⑤ 近5天连续下跌B线时间：{details.get('b_time', '无')}，B跌幅：{details.get('b_drop', 0)}%<br>
+⑥ AB合计跌幅：{details.get('a_drop', 0) + details.get('b_drop', 0)}% (≥27%)<br>
+⑦ 上一次触发价格：{details.get('last_trigger_price', 0)}，其98%阈值：{details.get('last_98', 0)} (当前价≤该值)
+            """
+        }
+    # ============ 新增策略四 drop_4 渲染分支 ============
+    elif strategy_name == "drop_4":
+        day_text = ""
+        day_list = details.get("prev_3_day", [])
+        for d in day_list:
+            day_text += f"日期:{d['date']} | 开盘:{d['open']} | 收盘:{d['close']} | 跌幅:{d['drop_rate']}%<br>"
+        return {
+            "desc": "<b>[策略四] 三日多重暴跌监控</b><br>日线策略：当日跌幅≤-10%，近3日存在单日大跌，且至少2根日线跌幅超6%。",
+            "conditions": f"""
+① 今日开盘价：{details.get('curr_open')}，实时现价：{details.get('curr_close')}，当日跌幅：{details.get('curr_drop')}% （要求 ≤ -10%）<br>
+② 前3天内存在单日跌幅 ≤ -10%：{details.get('has_10drop_3d')}<br>
+③ 前3天满足跌幅 ≤ -6% 的总天数：{details.get('count_6drop_3')} 天（要求 ≥ 2）<br>
+<hr/>
+<b>近三日完整日线核对明细：</b><br>
+{day_text}
+            """
         }
     else:
         return {
@@ -88,7 +123,7 @@ async def send_signal_email(exchange: str, symbol: str, strategy_name: str, pric
                 <p style="margin: 0; color: #374151; font-size: 13px; line-height: 1.6;">{details['conditions']}</p>
             </div>
         </div>
-        <div style="text-align: center; padding: 12px; color: #9ca3af; font-size: 12px; background: #f3f4f6; border-radius: 0 0 8px 8px;">
+        <div style="text-align: center; padding: 12px; color: #9ca3af; font-size: 12px; background: #f3f4f6; border-radius: 0 0 8px;">
             本邮件由自动量化系统发出，请及时回测行情。
         </div>
     """

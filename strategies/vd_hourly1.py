@@ -1,4 +1,5 @@
 # strategies/vd_hourly1.py
+# strategies/vd_hourly1.py
 import logging
 from typing import List
 from datetime import datetime, timezone, timedelta
@@ -15,6 +16,9 @@ class VdHourlyStrategy(BaseStrategy):
         """
         策略一：严格匹配手绘A→E→B时序下跌形态
         时序：A(最早) → E(中间) → B(当前最新)
+        新增条件：
+        - A时刻之前两天内每日的涨幅没有超过10%（涨跌幅数值）
+        - 或 A时刻之前四天之内没有涨幅超过20%（每日涨跌幅数值）
         """
         try:
             # 定义北京时间（UTC+8）时区
@@ -81,6 +85,13 @@ class VdHourlyStrategy(BaseStrategy):
             if not found_e:
                 return False
 
+            # ======================== 新增：获取日线K线（用于A点的涨幅校验） ========================
+            # 获取A点校验所需的日线数据（至少4天）
+            day_klines: List = await self.get_klines(exchange, symbol, timeframe="1d", limit=10)
+            if not day_klines or len(day_klines) < 4:
+                logger.warning(f"{exchange} {symbol} 日线数据不足，无法校验A点前置涨幅条件")
+                return False
+
             # 4. 遍历 A 点
             max_a = min(24, len(klines) - 1)
             for lookback_a in range(e_idx + 1, max_a + 1):
@@ -110,6 +121,41 @@ class VdHourlyStrategy(BaseStrategy):
                 if e_close_val > a_close:
                     continue
 
+                # ======================== 新增：A点前置涨幅条件校验 ========================
+                # 转换A点时间为UTC（用于匹配日线周期）
+                a_utc = a_time.replace(tzinfo=timezone.utc) if a_time.tzinfo is None else a_time
+                # 计算A时刻前2天/前4天的时间节点
+                two_days_before_a = a_utc - timedelta(days=2)
+                four_days_before_a = a_utc - timedelta(days=4)
+
+                # 初始化校验标记
+                two_days_over_10 = False  # A前2天内是否有日线涨幅>10%
+                four_days_over_20 = False  # A前4天内是否有日线涨幅>20%
+
+                # 遍历日线数据，校验涨跌幅
+                for day_k in day_klines:
+                    day_time = day_k.timestamp.replace(tzinfo=timezone.utc) if day_k.timestamp.tzinfo is None else day_k.timestamp
+                    # 只校验A时刻之前的日线
+                    if day_time >= a_utc:
+                        continue
+
+                    # 计算日线涨跌幅（百分比，保留2位）
+                    day_change = round(calc_real_drop(float(day_k.open), float(day_k.close)), 2)
+                    day_abs_change = abs(day_change)  # 取涨跌幅的绝对值
+
+                    # 校验1：A前2天内是否有涨幅>10%
+                    if day_time >= two_days_before_a and day_abs_change > 10.0:
+                        two_days_over_10 = True
+                    # 校验2：A前4天内是否有涨幅>20%
+                    if day_time >= four_days_before_a and day_abs_change > 20.0:
+                        four_days_over_20 = True
+
+                # 核心条件：A前2天无涨幅超10%  OR  A前4天无涨幅超20%（满足其一即可）
+                if two_days_over_10 and four_days_over_20:
+                    logger.info(f"{exchange} {symbol} A点({a_utc.astimezone(beijing_tz).strftime('%m-%d %H:%M')}) "
+                                f"前2天有涨幅>10% 且 前4天有涨幅>20%，不满足新增条件，跳过")
+                    continue
+
                 # 将 A 点时间转换为北京时间
                 if isinstance(a_time, datetime):
                     a_utc = a_time.replace(tzinfo=timezone.utc) if a_time.tzinfo is None else a_time
@@ -131,7 +177,10 @@ class VdHourlyStrategy(BaseStrategy):
                     "a_close": round(a_close, 4),
                     "a_b_hours_diff": a_b_hour_diff,
                     "last_trigger_price": round(last, 4) if last else 0,
-                    "last_trigger_98": last_98_val
+                    "last_trigger_98": last_98_val,
+                    # 新增：把A点前置涨幅校验结果加入详情
+                    "two_days_over_10": two_days_over_10,
+                    "four_days_over_20": four_days_over_20
                 }
                 # =====================================================================
 
