@@ -1,6 +1,7 @@
+import asyncio
+from datetime import datetime, timezone
 import ccxt.async_support as ccxt
 from config import Config
-from datetime import datetime, timezone
 
 
 class CryptoCrawler:
@@ -15,6 +16,7 @@ class CryptoCrawler:
             ex = cls({
                 "enableRateLimit": True,
                 "timeout": 20000,
+                # 保留你原本的代理硬编码形式
                 "proxies": {
                     "http": "http://127.0.0.1:7890",
                     "https": "http://127.0.0.1:7890",
@@ -22,10 +24,23 @@ class CryptoCrawler:
                 "aiohttp_proxy": "http://127.0.0.1:7890",
                 "aiohttp_proxy_url": "http://127.0.0.1:7890",
             })
+
+            # 🌟 核心改进：初始化时先预热加载 1 次市场元数据，把 exchangeInfo 写入内存
+            # 彻底解决后续高频抓取时 exchangeInfo 超时断流的问题
+            try:
+                print(f"⏳ 正在预热加载 {ex_id} 市场元数据 (exchangeInfo)...")
+                await ex.load_markets()
+                print(f"✅ {ex_id} 预热完毕，市场数据已加载到内存！")
+            except Exception as e:
+                print(f"❌ {ex_id} 预热加载失败，请检查 7890 代理是否连通: {str(e)[:60]}")
+
             self.exchanges[ex_id] = ex
 
     async def fetch_kline(self, ex_id, symbol, tf, limit):
-        ex = self.exchanges[ex_id]
+        ex = self.exchanges.get(ex_id)
+        if not ex:
+            return []
+
         try:
             ohlcv = await ex.fetch_ohlcv(symbol, timeframe=tf, limit=limit)
         except Exception as e:
@@ -60,14 +75,51 @@ class CryptoCrawler:
             })
         return data
 
-    # ======================== 📢 核心追加：获取20秒最新实时价格 ========================
+    # ======================== 📢 升级：20秒极速批量抓取最新实时价格 ========================
+    async def fetch_all_realtime_prices(self, ex_id):
+        """
+        ⚡ 仅需 1 次 HTTP 请求直接拉取该交易所所有币种的价格，
+        完美替代原来的逐个 fetch_ticker 循环，彻底防止 429 被封和代理卡死。
+        """
+        ex = self.exchanges.get(ex_id)
+        if not ex:
+            return []
+
+        target_symbols = set(Config.SYMBOLS.get(ex_id, []))
+        if not target_symbols:
+            return []
+
+        try:
+            # 发起 1 次全量批量请求
+            tickers = await ex.fetch_tickers()
+            results = []
+            now_dt = datetime.now(timezone.utc)
+
+            for raw_symbol, ticker in tickers.items():
+                # 兼容格式对齐（如 BTC/USDT:USDT 自动兼容为 BTC/USDT）
+                base_symbol = raw_symbol.split(':')[0] if ':' in raw_symbol else raw_symbol
+
+                if base_symbol in target_symbols or raw_symbol in target_symbols:
+                    price = ticker.get('last') or ticker.get('close')
+                    if price is not None:
+                        results.append({
+                            "exchange": ex_id,
+                            "symbol": base_symbol,  # 对齐标准 Symbol
+                            "price": float(price),
+                            "timestamp": now_dt
+                        })
+            return results
+        except Exception as e:
+            print(f" 批量获取 {ex_id} 实时价格失败: {str(e)[:60]}")
+            return []
+
+    # 保留你原有的单币种抓取（作为备选）
     async def fetch_realtime_price(self, ex_id, symbol):
         """专门、极其轻量地获取当前的最新即时价格(Ticker)"""
         ex = self.exchanges.get(ex_id)
         if not ex:
             return None
         try:
-            # fetch_ticker 极为轻量，只返回当前最新快照，不容易触发频率限制
             ticker = await ex.fetch_ticker(symbol)
 
             raw_ts = ticker.get('timestamp')
@@ -78,11 +130,10 @@ class CryptoCrawler:
             return {
                 "exchange": ex_id,
                 "symbol": symbol,
-                "price": float(ticker['last']),  # 获取最新成交价
+                "price": float(ticker['last']),
                 "timestamp": dt
             }
         except Exception as e:
-            # 使用 print 打印，防止高频刷爆主系统的核心日志文件
             print(f" 获取 {ex_id} {symbol} 实时价格失败: {str(e)[:50]}")
             return None
 

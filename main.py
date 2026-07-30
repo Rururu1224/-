@@ -13,6 +13,9 @@ from sqlalchemy.dialects.postgresql import insert
 from email_sender import send_email_report
 from hour import build_hourly_email_content
 
+# 🌟 导入单独文件中的每日汇总任务
+from daily_summary_task import run_daily_strategy_summary
+
 # 确保路径正确
 try:
     from strategies.init import run_all_strategies
@@ -46,14 +49,11 @@ crawler_instance = CryptoCrawler()
 def get_hourly_to_emails():
     """【纯动态对齐】安全读取整点大盘报表的收件人列表"""
     try:
-        # 直接去 Config 类里拿已经加载并切分好的列表变量
         emails = getattr(Config, "TO_EMAIL_HOURLY", [])
 
-        # 如果 config 里已经是切分好的列表，直接清洗空格后返回
         if isinstance(emails, list):
             return [str(e).strip() for e in emails if str(e).strip()]
 
-        # 兼容以防万一在某些特殊环境下变成字符串的情况
         if isinstance(emails, str):
             return [e.strip() for e in emails.replace("，", ",").split(",") if e.strip()]
 
@@ -65,14 +65,11 @@ def get_hourly_to_emails():
 def get_strategy_to_emails():
     """【纯动态对齐】安全读取策略买卖信号警报的收件人列表"""
     try:
-        # 直接去 Config 类里拿已经加载并切分好的策略变量
         emails = getattr(Config, "TO_EMAIL_STRATEGY", [])
 
-        # 如果 config 里已经是切分好的列表，直接清洗空格后返回
         if isinstance(emails, list):
             return [str(e).strip() for e in emails if str(e).strip()]
 
-        # 兼容以防万一在某些特殊环境下变成字符串的情况
         if isinstance(emails, str):
             return [e.strip() for e in emails.replace("，", ",").split(",") if e.strip()]
 
@@ -114,7 +111,6 @@ async def job():
         return
 
     try:
-        # ⚡ 效率修复：从循环单条提交进化为高性能 mappings 批量提交，消除潜在死锁
         async with AsyncSessionLocal() as sess:
             mappings = [{
                 "exchange": item["exchange"],
@@ -130,7 +126,7 @@ async def job():
 
             stmt = insert(KlineData)
             upsert_stmt = stmt.on_conflict_do_update(
-                constraint="uix_kline_unique",
+                index_elements=["exchange", "symbol", "timestamp", "timeframe"],
                 set_={
                     "open": stmt.excluded.open,
                     "high": stmt.excluded.high,
@@ -146,7 +142,7 @@ async def job():
         logging.error(f"❌ K线同步入库发生严重故障: {str(e)}", exc_info=True)
 
 
-# ======================== 任务 2：20秒高频价格监控及策略扫描 ========================
+# ======================== 任务 2：20秒高频实时价格监控及策略扫描 (高效批量版) ========================
 async def realtime_price_job():
     logging.info("🚀 20秒高频实时价格监控及策略秒级扫描协程已独立启动")
     if not crawler_instance.exchanges:
@@ -156,21 +152,10 @@ async def realtime_price_job():
         logging.info("===== 新一轮20秒策略扫描循环开始 =====")
         start_time = asyncio.get_event_loop().time()
         try:
-            all_symbols = []
-            for ex in Config.EXCHANGES:
-                for symbol in Config.SYMBOLS.get(ex, []):
-                    all_symbols.append((ex, symbol))
-
             results = []
-            batch_size = 30
-            for i in range(0, len(all_symbols), batch_size):
-                batch = all_symbols[i:i + batch_size]
-                sub_tasks = [crawler_instance.fetch_realtime_price(ex, symbol) for ex, symbol in batch]
-                batch_res = await asyncio.gather(*sub_tasks, return_exceptions=True)
-                for br in batch_res:
-                    if br and isinstance(br, dict):
-                        results.append(br)
-                await asyncio.sleep(0.1)
+            for ex in Config.EXCHANGES:
+                prices = await crawler_instance.fetch_all_realtime_prices(ex)
+                results.extend(prices)
 
             if results:
                 async with AsyncSessionLocal() as sess:
@@ -192,6 +177,7 @@ async def realtime_price_job():
                     await sess.execute(upsert_price, price_mappings)
                     await sess.commit()
 
+            # 执行策略诊断
             for ex in Config.EXCHANGES:
                 for symbol in Config.SYMBOLS.get(ex, []):
                     try:
@@ -212,7 +198,6 @@ async def realtime_price_job():
 async def hourly_report_job():
     logging.info("⏰ 触发整点大盘多周期数据报表构建工作...")
     try:
-        # 直接调用生成 HTML 内容，不再在外面做不匹配的 None 校验拦截
         hourly_content = await build_hourly_email_content()
         to_emails = get_hourly_to_emails()
 
@@ -228,7 +213,7 @@ async def auto_clean_old_data_job():
     logging.info("🧹 开始清理数据库历史沉淀 → 剔除 2 天前的旧流水记录")
     try:
         from sqlalchemy import delete
-        two_days_ago = datetime.now(timezone.utc) - timedelta(days=2)  # 修复过时警告
+        two_days_ago = datetime.now(timezone.utc) - timedelta(days=2)
 
         async with AsyncSessionLocal() as sess:
             stmt_price = delete(RealtimePrice).where(RealtimePrice.timestamp < two_days_ago)
@@ -245,9 +230,11 @@ async def auto_clean_old_data_job():
 
 # ======================== 定时任务调度配置 ========================
 def start_scheduler():
-    scheduler = AsyncIOScheduler()
+    # 使用北京时间时区配置 APScheduler，确保 hour=8 为北京时间 08:00
+    tz_cn = timezone(timedelta(hours=8))
+    scheduler = AsyncIOScheduler(timezone=tz_cn)
 
-    # 1. 将 minute 设定为 "*"，每分钟高频抓取 K 线
+    # 1. 每分钟高频抓取 K 线
     scheduler.add_job(
         job,
         "cron",
@@ -256,16 +243,16 @@ def start_scheduler():
         max_instances=1
     )
 
-    # 2. 整点大盘邮件错峰在每小时的第 3 分钟触发
+    # 2. 整点大盘邮件（每小时第 3 分钟触发）
     scheduler.add_job(
         hourly_report_job,
         "cron",
-        minute="3",  # 👈 锁定在每小时的第 3 分钟发信
+        minute="3",
         misfire_grace_time=300,
         max_instances=1
     )
 
-    # 3. 每日清理维护任务
+    # 3. 每日凌晨 3 点数据清理任务
     scheduler.add_job(
         auto_clean_old_data_job,
         "cron",
@@ -275,8 +262,18 @@ def start_scheduler():
         max_instances=1
     )
 
+    # 4. 🌟 调用独立文件 daily_summary_task.py 中的每日 08:00 汇总任务
+    scheduler.add_job(
+        run_daily_strategy_summary,
+        "cron",
+        hour="8",
+        minute="0",
+        misfire_grace_time=600,
+        max_instances=1
+    )
+
     scheduler.start()
-    logging.info(f"✅ APScheduler 定时引擎重构完成：爬虫切换至 [1分钟高频同步]，报表邮件错峰锁定 [整点+3分钟]。")
+    logging.info(f"✅ APScheduler 定时引擎启动完成：每日 08:00 策略汇总已挂载。")
 
 
 def validate_config():
@@ -290,7 +287,7 @@ async def main():
     validate_config()
     await create_tables()
 
-    # 启动异步定时任务调度器
+    # 启动定时任务调度器
     start_scheduler()
 
     # 将 20 秒高频抓取与扫描任务独立挂载至后台任务协程中运行

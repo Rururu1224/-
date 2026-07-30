@@ -9,6 +9,9 @@ from .abcd28 import StrategyABCD28
 from .vd_abc4h import StrategyVDABC4H
 from .vd_hourly1 import VdHourlyStrategy
 from .drop_4 import StrategyDrop4
+from .drop_5 import StrategyDrop5
+from .drop_6 import StrategyDrop6
+from .drop_7 import Strategy7
 
 # 所有策略列表
 ALL_STRATEGIES = [
@@ -21,6 +24,9 @@ ALL_STRATEGIES = [
     StrategyDrop30d(),
     StrategyDrop4(),
     StrategyExtremeDrop20d(),
+    StrategyDrop5(),
+    StrategyDrop6(),
+    Strategy7(),
 ]
 
 async def run_all_strategies(exchange: str, symbol: str):
