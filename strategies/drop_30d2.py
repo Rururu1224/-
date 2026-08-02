@@ -2,14 +2,16 @@
 from .base import BaseStrategy
 from .signal_helper import save_signal, send_signal_email
 import logging
-
+from core.store import store
 logger = logging.getLogger(__name__)
 
 
 class StrategyDrop30d(BaseStrategy):
     name = "drop_30d"
 
-    async def run(self, exchange: str, symbol: str) -> bool:
+    async def analyze(self, exchange: str, symbol: str) -> bool:
+
+
 
         klines = await self.get_klines(exchange, symbol, timeframe="1d", limit=40)
         if len(klines) < 30:
@@ -20,7 +22,7 @@ class StrategyDrop30d(BaseStrategy):
         # 第 0 根代表当前未收盘的“今天”这根日线 K 线
         today = klines[0]
 
-        #20s读取一次作为当前价格
+        # 20s读取一次作为当前价格
         curr_price = await self.get_realtime_price(exchange, symbol)
         if curr_price is None:
             curr_price = float(today.close)
@@ -56,13 +58,13 @@ class StrategyDrop30d(BaseStrategy):
         if not (cond1 or cond2):
             return False
 
-        # ==========  条件 4：当前价格小于上次满足条件的 98% ==========
+        # ==========  条件 4：当前价格小于上次满足条件的 97% ==========
         last_trigger_price = await self.get_last_trigger_price(exchange, symbol)
-        last_98 = last_trigger_price * 0.98 if last_trigger_price else 0.0
+        # 按策略要求修改为 97% (0.97)
+        last_97 = last_trigger_price * 0.97 if last_trigger_price else 0.0
         if last_trigger_price is not None:
-            if curr_price > min_price_30d:
-                return False
-            if curr_price > last_trigger_price * 0.98:
+            # 删除了错误的 `if curr_price > min_price_30d:` 判断，确保能正确比对上一次触发价
+            if curr_price > last_trigger_price * 0.97:
                 return False
 
         # 时间格式化函数
@@ -78,7 +80,7 @@ class StrategyDrop30d(BaseStrategy):
             "today_drop": round(today_drop, 2),
             "yesterday_drop": round(yesterday_drop, 2),
             "last_trigger_price": round(last_trigger_price, 4) if last_trigger_price else 0,
-            "last_98": round(last_98, 4)
+            "last_97": round(last_97, 4)
         }
 
         # ========== 条件全部完美通过，触发报警与记录 ==========
@@ -87,8 +89,12 @@ class StrategyDrop30d(BaseStrategy):
             # 追加邮件数据参数
             await send_signal_email(exchange, symbol, self.name, curr_price, email_data)
             logger.info(
-                f" 策略触发成功 [{self.name}] -> {exchange} {symbol} 20s实时现价: {curr_price}，今日实时跌幅: {today_drop:.2f}%, 昨天收盘跌幅: {yesterday_drop:.2f}%")
+                f"🔥 策略触发成功 [{self.name}] -> {exchange} {symbol} 20s实时现价: {curr_price}，今日实时跌幅: {today_drop:.2f}%, 昨天收盘跌幅: {yesterday_drop:.2f}%")
+
+
+
+
         except Exception as e:
-            logger.error(f" 策略 [{self.name}] 触发后通知/持久化失败: {e}")
+            logger.error(f"❌ 策略 [{self.name}] 触发后通知/持久化失败: {e}")
 
         return True

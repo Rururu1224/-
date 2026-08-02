@@ -7,14 +7,14 @@ from strategies.signal_helper import save_signal, send_signal_email
 # 新增数据库、sql查询导入
 from database import AsyncSessionLocal, StrategySignal
 from sqlalchemy import select
-
+from core.store import store
 logger = logging.getLogger(__name__)
 
 
 class StrategyDrop4(BaseStrategy):
     name = "drop_4"
 
-    async def run(self, exchange: str, symbol) -> bool:
+    async def analyze(self, exchange: str, symbol) -> bool:
         """
         策略四规则：
         1. 当前日线跌幅 <= -10%
@@ -22,6 +22,7 @@ class StrategyDrop4(BaseStrategy):
         3. 三天之内 至少有两个跌幅 <=-6%
         4. 当前价格小于上次满足条件时价格的98%
         """
+
         # 拉取最近10根日线，足够覆盖3天需求
         klines: List = await self.get_klines(exchange, symbol, timeframe="1d", limit=10)
         if len(klines) < 4:
@@ -30,6 +31,9 @@ class StrategyDrop4(BaseStrategy):
 
         # 当前当日K线（最新一根未收盘/实时更新）
         today_k = klines[0]
+
+
+
         today_open = float(today_k.open)
         today_close = float(today_k.close)
         today_drop = round(((today_close - today_open) / today_open) * 100, 2)
@@ -103,6 +107,9 @@ class StrategyDrop4(BaseStrategy):
         try:
             await save_signal(exchange, symbol, self.name, current_price)
             await send_signal_email(exchange, symbol, self.name, current_price, detail_info)
+
+
+
             logger.info(
                 f"【{self.name}】触发 {exchange}  {symbol} 当日跌幅{today_drop}%，满足3日下跌条件，当前价{current_price} < 上次触发价98%({price_threshold})"
             )

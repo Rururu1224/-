@@ -6,12 +6,12 @@ from strategies.base import BaseStrategy, calc_real_drop
 from strategies.signal_helper import save_signal, send_signal_email
 
 logger = logging.getLogger(__name__)
-
+from core.store import store
 
 class StrategyDrop6(BaseStrategy):
     name: str = "drop_6"
 
-    async def run(self, exchange: str, symbol: str) -> bool:
+    async def analyze(self, exchange: str, symbol: str) -> bool:
         """
         策略六规则：
         1. 当前日线B为下跌（跌幅<0）
@@ -21,6 +21,9 @@ class StrategyDrop6(BaseStrategy):
         5. 当前B价 ≤ A点最低价 * 0.92
         6. 当前价格 ≤ 本策略上次触发价的98%
         """
+
+
+
         try:
             # 拉取20根日线足够覆盖周期
             day_klines: List = await self.get_klines(exchange, symbol, timeframe="1d", limit=20)
@@ -127,6 +130,9 @@ class StrategyDrop6(BaseStrategy):
             }
 
             logger.info(f"🔥[{self.name}] {exchange} {symbol} 触发，现价{current_price_b}")
+
+
+
             try:
                 await save_signal(exchange, symbol, self.name, current_price_b)
                 await send_signal_email(exchange, symbol, self.name, current_price_b, detail_info)

@@ -3,8 +3,6 @@ from typing import List, Optional
 from datetime import datetime, timezone, timedelta
 from strategies.base import BaseStrategy
 from strategies.signal_helper import save_signal, send_signal_email
-from database import AsyncSessionLocal, StrategySignal
-from sqlalchemy import select
 
 logger = logging.getLogger(__name__)
 
@@ -12,22 +10,22 @@ logger = logging.getLogger(__name__)
 class StrategyVdHourly(BaseStrategy):
     name = "vd_hourly"
 
-    async def run(self, exchange: str, symbol: str) -> bool:
+    async def analyze(self, exchange: str, symbol: str) -> bool:
         """
         策略一：单位时间一小时 (vd_hourly)
 
         条件逻辑：
-        1. A时刻之前两天内每日的涨幅没有超过10%（每日涨跌幅 <= 10%），且前四天之内没有每日涨幅超过20%（每日涨跌幅 <= 20%）。
-        2. 距离当前时刻（B）前16小时之内没有涨幅 >= 5% 的 1H K线。
-        3. A时刻必须是阴线/跌 (a_close < a_open)，且 A时刻的虚降 >= 1.4% ( (close - low) / open * 100 >= 1.4% )。
+        1. A时刻之前两天内每日涨幅 <= 10%，前四天之内没有每日涨幅 > 20%。
+        2. 距离当前时刻（B）前 16 小时之内没有涨幅 >= 5% 的 1H K线。
+        3. A时刻必须是阴线/跌 (a_close < a_open)，且 A时刻的虚降 >= 1.4% ( (open - low) / open * 100 >= 1.4% )。
         4. 当前时刻 B 价格 <= A时刻最低价的 97% ( B_price <= A_low * 0.97 )。
-        5. B 最近 6 小时内（近 6 根 1H K线），至少有一个跌幅 >= 2% 的点，令其为 E。
-           【新增】：E 必须是阴线/跌 (e_close < e_open)。
+        5. B 最近 6 小时内（近 6 根 1H K线），至少有一个跌幅 >= 2% 的点 E，且 E 必须是阴线/跌 (e_close < e_open)。
         6. E 的收盘价 <= A 的收盘价 ( E_close <= A_close )。
-        7. B 的价格 <= 最近四个小时的最低价。
+        7. B 的价格 <= 最近 4 个小时的最低价。
         8. A 与 B 相差不超过 24 小时。
         9. 当前满足条件的价格 <= 上一次满足条件的 98%。
         """
+
         beijing_tz = timezone(timedelta(hours=8))
 
         # -------------------------------------------------------------
@@ -36,7 +34,7 @@ class StrategyVdHourly(BaseStrategy):
         current_price = await self.get_realtime_price(exchange, symbol)
 
         # -------------------------------------------------------------
-        # 2. 拉取数据 (1H K线 与 1D K线)
+        # 2. 从 DataStore 拉取 1H 与 1D K线数据
         # -------------------------------------------------------------
         hourly_klines: List = await self.get_klines(exchange, symbol, timeframe="1h", limit=40)
         daily_klines: List = await self.get_klines(exchange, symbol, timeframe="1d", limit=15)
@@ -44,7 +42,7 @@ class StrategyVdHourly(BaseStrategy):
         if len(hourly_klines) < 25 or len(daily_klines) < 6:
             return False
 
-        # 确保 1H K线按时间降序（最新在前）
+        # 确保 1H K线按时间降序排列（索引 0 为最新/当前 K线）
         hourly_klines = sorted(hourly_klines, key=lambda x: x.timestamp, reverse=True)
 
         if current_price is None:
@@ -71,7 +69,7 @@ class StrategyVdHourly(BaseStrategy):
             return False
 
         # -------------------------------------------------------------
-        # 5. 校验 条件5 & 6：B 最近 6 小时内至少有一个跌幅 >= 2% 的点 E
+        # 5. 校验 条件5 & 6：B 最近 6 小时内至少有一个跌幅 >= 2% 的点 E（E 必须是阴线）
         # -------------------------------------------------------------
         last_6h_klines = hourly_klines[:6]
         e_candidates = []
@@ -79,7 +77,7 @@ class StrategyVdHourly(BaseStrategy):
             o_val = float(hk.open)
             c_val = float(hk.close)
 
-            # 【新增要求】：E 必须是阴线（跌）且跌幅 >= 2%
+            # E 必须是阴线（跌）且跌幅 >= 2%
             if c_val < o_val and o_val > 0:
                 drop_rate = ((o_val - c_val) / o_val) * 100
                 if drop_rate >= 2.0:
@@ -91,10 +89,10 @@ class StrategyVdHourly(BaseStrategy):
                     })
 
         if not e_candidates:
-            return False  # 最近6小时内没有符合条件的 E 点
+            return False  # 最近 6 小时内没有符合条件的 E 点
 
         # -------------------------------------------------------------
-        # 6. 遍历寻找满足条件的 A 时刻 (A 与 B 相差不超过 24 小时)
+        # 6. 遍历寻找满足条件的 A 时刻 (A 与 B 相差不超过 24 小时，即索引 1~24)
         # -------------------------------------------------------------
         a_matched = False
         target_a_kline = None
@@ -116,11 +114,11 @@ class StrategyVdHourly(BaseStrategy):
             if a_open <= 0:
                 continue
 
-            # 【新增要求】：A 必须是阴线（跌）
+            # A 必须是阴线（跌）
             if a_close >= a_open:
                 continue
 
-            # 条件3：A 的虚降 >= 1.4% => (close - low) / open * 100 >= 1.4%
+            # 条件3：A 的虚降 >= 1.4% => (open - low) / open * 100 >= 1.4%
             a_vd = ((a_close - a_low) / a_open) * 100
             if a_vd < 1.4:
                 continue
@@ -161,7 +159,7 @@ class StrategyVdHourly(BaseStrategy):
         # -------------------------------------------------------------
         # 7. 校验 条件9：当前满足条件的价格 <= 上一次满足条件的 98%
         # -------------------------------------------------------------
-        last_signal_price = await self.get_last_signal_price(exchange, symbol, self.name)
+        last_signal_price = await self.get_last_trigger_price(exchange, symbol)
         price_threshold = 0.0
 
         if last_signal_price is not None:
@@ -173,7 +171,7 @@ class StrategyVdHourly(BaseStrategy):
                 return False
 
         # -------------------------------------------------------------
-        # 8. 触发报警，组装数据并下发邮件与入库
+        # 8. 触发报警，组装数据下发邮件与入库
         # -------------------------------------------------------------
         a_time_str = target_a_kline.timestamp.astimezone(beijing_tz).strftime("%Y-%m-%d %H:%M")
 
@@ -205,24 +203,28 @@ class StrategyVdHourly(BaseStrategy):
             logger.info(
                 f"🔥【{self.name}】触发 {exchange} {symbol} 当前价:{current_price} | A点({a_time_str}) 虚降:{a_vd_val}% | E点跌幅:{target_e_info['drop']}%"
             )
+
+            # 🔴 提示：此处删除了 store.update_signal_time，由基类 BaseStrategy.run 统一管理[cite: 11, 24]
+
         except Exception as e:
             logger.error(f"[{self.name}] 信号保存/发信失败 {exchange} {symbol}: {str(e)}", exc_info=True)
 
         return True
 
-    def _check_daily_rise_limits(self, a_timestamp: datetime, daily_klines: List) -> bool:
+    @staticmethod
+    def _check_daily_rise_limits(a_timestamp: datetime, daily_klines: List) -> bool:
         """
-        校验条件1（严格按原版返回 bool 保持兼容）：
-        - A时刻之前两天内每日涨幅没有超过 10%
+        校验条件1：
+        - A时刻之前两天内每日涨幅未超过 10%
         - A时刻之前四天之内没有每日涨幅超过 20%
         """
         if not daily_klines:
             return False
 
-        # 【核心修复】：强行按时间降序排列，防止接口返回升序导致索引倒置找错历史天数
+        # 1. 补上降序排列逻辑（修复图片中的 sorted_daily 报错）
         sorted_daily = sorted(daily_klines, key=lambda x: x.timestamp, reverse=True)
 
-        # 找到 A 点所在日期的基准点
+        # 2. 找到 A 点所在日期的基准位置
         a_day_idx = None
         for idx, dk in enumerate(sorted_daily):
             if dk.timestamp <= a_timestamp:
@@ -232,20 +234,19 @@ class StrategyVdHourly(BaseStrategy):
         if a_day_idx is None:
             return False
 
-        # 取 A 点之前 2 天的日线
+        # 3. 取 A 点之前的 2 天日线校验 (涨幅 <= 10%)
         prev_2d = sorted_daily[a_day_idx + 1: a_day_idx + 3]
         for dk in prev_2d:
             o = float(dk.open)
             c = float(dk.close)
             h = float(dk.high)
             if o > 0:
-                # 实体涨幅与最高影线涨幅，任一超 10% 即拦截
                 body_change = ((c - o) / o) * 100
                 high_change = ((h - o) / o) * 100
                 if body_change > 10.0 or high_change > 10.0:
                     return False
 
-        # 取 A 点之前 4 天的日线
+        # 4. 取 A 点之前的 4 天日线校验 (涨幅 <= 20%)
         prev_4d = sorted_daily[a_day_idx + 1: a_day_idx + 5]
         for dk in prev_4d:
             o = float(dk.open)
@@ -258,19 +259,3 @@ class StrategyVdHourly(BaseStrategy):
                     return False
 
         return True
-
-    async def get_last_signal_price(self, exchange: str, symbol: str, strategy_name: str) -> Optional[float]:
-        """查询该币种该策略上一次触发的价格"""
-        try:
-            async with AsyncSessionLocal() as sess:
-                stmt = select(StrategySignal.price).where(
-                    StrategySignal.exchange == exchange,
-                    StrategySignal.symbol == symbol,
-                    StrategySignal.strategy_name == strategy_name
-                ).order_by(StrategySignal.triggered_at.desc()).limit(1)
-                res = await sess.execute(stmt)
-                price = res.scalar_one_or_none()
-                return float(price) if price else None
-        except Exception as e:
-            logger.error(f"[{self.name}] 查询 {exchange} {symbol} 历史信号失败: {str(e)}", exc_info=True)
-            return None

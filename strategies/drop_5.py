@@ -5,12 +5,12 @@ from datetime import datetime, timezone, timedelta
 from strategies.base import BaseStrategy, calc_virtual_drop, calc_real_drop
 
 logger = logging.getLogger(__name__)
-
+from core.store import store
 
 class StrategyDrop5(BaseStrategy):
     name: str = "drop_5"
 
-    async def run(self, exchange: str, symbol: str) -> bool:
+    async def analyze(self, exchange: str, symbol: str) -> bool:
         """
         策略五：20天内超跌触发策略
         条件：
@@ -21,6 +21,7 @@ class StrategyDrop5(BaseStrategy):
         5. B点价格是最近20天内的最小值
         6. 当前价格 ≤ 上一次触发价格的98%
         """
+
         try:
             # 1. 获取日线K线数据（至少20天）
             day_klines: List = await self.get_klines(exchange, symbol, timeframe="1d", limit=20)
@@ -141,7 +142,12 @@ class StrategyDrop5(BaseStrategy):
                 "last_98_val": last_98_val
             }
 
+
+
             logger.info(f"🔥 策略五触发 {exchange} {symbol} 价格：{current_price_b}")
+
+
+
             try:
                 from strategies.signal_helper import save_signal, send_signal_email
                 await save_signal(exchange, symbol, self.name, current_price_b)

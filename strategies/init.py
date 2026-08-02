@@ -7,7 +7,7 @@ from .vd_abpre import StrategyVDABPre
 from .vd_abc98 import StrategyVDABC98
 from .abcd28 import StrategyABCD28
 from .vd_abc4h import StrategyVDABC4H
-from .vd_hourly1 import VdHourlyStrategy
+from .vd_hourly1 import StrategyVdHourly
 from .drop_4 import StrategyDrop4
 from .drop_5 import StrategyDrop5
 from .drop_6 import StrategyDrop6
@@ -20,7 +20,7 @@ ALL_STRATEGIES = [
     StrategyVDABC98(),
     StrategyABCD28(),
     StrategyVDABC4H(),
-    VdHourlyStrategy(),
+    StrategyVdHourly(),
     StrategyDrop30d(),
     StrategyDrop4(),
     StrategyExtremeDrop20d(),

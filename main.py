@@ -5,7 +5,7 @@ from logging.handlers import RotatingFileHandler
 from datetime import datetime, timedelta, timezone
 
 # 从你的 database 模块中引入模型和基础组件
-from database import AsyncSessionLocal, create_tables, KlineData, RealtimePrice, StrategySignal
+from database import AsyncSessionLocal, create_tables, KlineData, StrategySignal
 from crawler import CryptoCrawler
 from config import Config
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -15,6 +15,9 @@ from hour import build_hourly_email_content
 
 # 🌟 导入单独文件中的每日汇总任务
 from daily_summary_task import run_daily_strategy_summary
+
+# 🌟 导入内存数据总线 (DataStore)
+from core.store import store
 
 # 确保路径正确
 try:
@@ -44,7 +47,7 @@ logging.basicConfig(
 crawler_instance = CryptoCrawler()
 
 
-# ======================== 📬 收件人精准动态读取模块（完全不硬编码） ========================
+# ======================== 📬 收件人精准动态读取模块 ========================
 
 def get_hourly_to_emails():
     """【纯动态对齐】安全读取整点大盘报表的收件人列表"""
@@ -78,7 +81,7 @@ def get_strategy_to_emails():
     return []
 
 
-# ======================== 任务 1：1分钟高频 K线爬取 ========================
+# ======================== 任务 1：1分钟高频 K线爬取（双发：数据库 + 内存缓存） ========================
 async def job():
     logging.info("开始执行任务 → 爬取并同步K线数据（每分钟高频对齐）...")
     if not crawler_instance.exchanges:
@@ -110,6 +113,18 @@ async def job():
         logging.warning("❌ 本轮未同步到任何有效K线数据")
         return
 
+    # 🌟 1. 同步更新内存 DataStore (供策略层极速读取)
+    kline_grouped = {}
+    for item in kline_list:
+        group_key = (item["exchange"], item["symbol"], item["timeframe"])
+        if group_key not in kline_grouped:
+            kline_grouped[group_key] = []
+        kline_grouped[group_key].append(item)
+
+    for (ex, sym, tf), klines in kline_grouped.items():
+        store.update_klines(ex, sym, tf, klines)
+
+    # 🌟 2. 数据库持久化（供整点报表及 08:00 汇总统计查询）
     try:
         async with AsyncSessionLocal() as sess:
             mappings = [{
@@ -137,14 +152,14 @@ async def job():
             )
             await sess.execute(upsert_stmt, mappings)
             await sess.commit()
-        logging.info(f"✅ K线历史主数据高频洗净入库完成：批量提交 {len(kline_list)} 条记录")
+        logging.info(f"✅ K线数据同步完成：内存已更新，数据库批量提交 {len(kline_list)} 条记录")
     except Exception as e:
         logging.error(f"❌ K线同步入库发生严重故障: {str(e)}", exc_info=True)
 
 
-# ======================== 任务 2：20秒高频实时价格监控及策略扫描 (高效批量版) ========================
+# ======================== 任务 2：20秒高频实时价格监控及策略扫描 (纯内存高性能版) ========================
 async def realtime_price_job():
-    logging.info("🚀 20秒高频实时价格监控及策略秒级扫描协程已独立启动")
+    logging.info("🚀 20秒高频实时价格监控及策略秒级扫描协程已独立启动 (内存总线模式)")
     if not crawler_instance.exchanges:
         await crawler_instance.init_exchanges()
 
@@ -157,35 +172,26 @@ async def realtime_price_job():
                 prices = await crawler_instance.fetch_all_realtime_prices(ex)
                 results.extend(prices)
 
+            # 🌟 关键改造：直接更新内存 DataStore，彻底取消数据库高频写操作
             if results:
-                async with AsyncSessionLocal() as sess:
-                    price_mappings = [{
-                        "exchange": res["exchange"],
-                        "symbol": res["symbol"],
-                        "price": res["price"],
-                        "timestamp": res["timestamp"]
-                    } for res in results]
+                for res in results:
+                    store.update_price(res["exchange"], res["symbol"], res)
 
-                    stmt = insert(RealtimePrice)
-                    upsert_price = stmt.on_conflict_do_update(
-                        index_elements=["exchange", "symbol"],
-                        set_={
-                            "price": stmt.excluded.price,
-                            "timestamp": stmt.excluded.timestamp
-                        }
-                    )
-                    await sess.execute(upsert_price, price_mappings)
-                    await sess.commit()
-
-            # 执行策略诊断
+            # 执行策略诊断（全从内存读，零 SQL 耗时）
+            triggered_count = 0
             for ex in Config.EXCHANGES:
                 for symbol in Config.SYMBOLS.get(ex, []):
                     try:
                         hits = await run_all_strategies(ex, symbol)
                         if hits:
+                            triggered_count += 1
                             logging.info(f"🔥【策略触发捕捉成功】{ex} | {symbol} | {hits}")
                     except Exception as e:
                         logging.error(f"❌ 高频实时策略逻辑执行异常 {ex} {symbol}：{str(e)}")
+
+                    await asyncio.sleep(0)
+
+            logging.info(f"⚡ [20s轮询完成] 刷新内存价格 {len(results)} 个 | 触发信号 {triggered_count} 个")
 
         except Exception as e:
             logging.error(f"❌ 高频实时循环扫描出现故障: {e}", exc_info=True)
@@ -210,20 +216,18 @@ async def hourly_report_job():
 
 # ======================== 任务 4：数据维护清理逻辑 ========================
 async def auto_clean_old_data_job():
-    logging.info("🧹 开始清理数据库历史沉淀 → 剔除 2 天前的旧流水记录")
+    logging.info("🧹 开始清理数据库历史沉淀 → 剔除 2 天前的旧信号记录")
     try:
         from sqlalchemy import delete
         two_days_ago = datetime.now(timezone.utc) - timedelta(days=2)
 
         async with AsyncSessionLocal() as sess:
-            stmt_price = delete(RealtimePrice).where(RealtimePrice.timestamp < two_days_ago)
-            await sess.execute(stmt_price)
-
+            # 清理 2 天前的策略触发历史记录（RealtimePrice 不再落库，因此无需清理该表）
             stmt_signal = delete(StrategySignal).where(StrategySignal.triggered_at < two_days_ago)
             await sess.execute(stmt_signal)
 
             await sess.commit()
-            logging.info(f"✅ 自动维护清理完成！旧的记录已成功删除。")
+            logging.info(f"✅ 自动维护清理完成！旧的策略信号记录已成功删除。")
     except Exception as e:
         logging.error(f"❌ 数据库自动清理维护作业失败：{str(e)}", exc_info=True)
 
@@ -262,7 +266,7 @@ def start_scheduler():
         max_instances=1
     )
 
-    # 4. 🌟 调用独立文件 daily_summary_task.py 中的每日 08:00 汇总任务
+    # 4. 🌟 每日 08:00 策略汇总任务（完整保留）
     scheduler.add_job(
         run_daily_strategy_summary,
         "cron",
@@ -290,10 +294,10 @@ async def main():
     # 启动定时任务调度器
     start_scheduler()
 
-    # 将 20 秒高频抓取与扫描任务独立挂载至后台任务协程中运行
+    # 将 20 秒高频抓取与扫描任务独立挂载至后台任务协程中运行（内存加速版）
     asyncio.create_task(realtime_price_job())
 
-    logging.info("🚀 虚拟货币大盘监控及精细化整点复盘系统已安全挂起运行。")
+    logging.info("🚀 虚拟货币大盘监控及精细化整点复盘系统（内存总线版）已安全挂起运行。")
 
     # 优雅挂起
     stop_event = asyncio.Event()

@@ -2,14 +2,17 @@
 from .base import BaseStrategy
 from .signal_helper import save_signal, send_signal_email
 import logging
-
+from core.store import store
 logger = logging.getLogger(__name__)
 
 
 class StrategyExtremeDrop20d(BaseStrategy):
     name = "extreme_drop_20d"
 
-    async def run(self, exchange: str, symbol: str) -> bool:
+    async def analyze(self, exchange: str, symbol: str) -> bool:
+
+
+
         #  注意：该策略依赖 1d 周期，请确保 config.py 中的 TIMEFRAMES 包含 '1d'
         klines = await self.get_klines(exchange, symbol, limit=40, timeframe="1d")
         if len(klines) < 25:
@@ -112,6 +115,8 @@ class StrategyExtremeDrop20d(BaseStrategy):
             await send_signal_email(exchange, symbol, self.name, curr_price, email_data)
             logger.info(
                 f" 策略触发成功 [{self.name}] -> {exchange} {symbol} 20s实时现价: {curr_price}，今日实时跌幅: {today_drop:.2f}%")
+
+
         except Exception as e:
             logger.error(f" 策略 [{self.name}] 触发后通知/持久化失败: {e}")
 

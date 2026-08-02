@@ -3,14 +3,14 @@ from typing import List
 from datetime import datetime, timezone, timedelta
 from strategies.base import BaseStrategy, calc_real_drop
 from strategies.signal_helper import save_signal, send_signal_email
-
+from core.store import store
 logger = logging.getLogger(__name__)
 
 
 class Strategy7(BaseStrategy):
     name: str = "drop_7"
 
-    async def run(self, exchange: str, symbol: str) -> bool:
+    async def analyze(self, exchange: str, symbol: str) -> bool:
         """
         策略七：（以一小时为单位）
         - 当前为 D，D 小于等于最近 20 小时最小值
@@ -24,6 +24,9 @@ class Strategy7(BaseStrategy):
         - B 与 C 之间存在至少一个涨幅 >= 0.4%
         - 当前满足条件的价格小于等于上一次满足条件的 98%
         """
+
+
+
         try:
             beijing_tz = timezone(timedelta(hours=8))
 
@@ -147,6 +150,9 @@ class Strategy7(BaseStrategy):
                 return False
 
             logger.info(f"🔥 策略七触发（20小时阶梯连跌+收盘价依次递减）{exchange} {symbol} 价格：{current_price_d}")
+
+
+
             try:
                 await save_signal(exchange, symbol, self.name, current_price_d)
                 await send_signal_email(exchange, symbol, self.name, current_price_d, strategy_details)
