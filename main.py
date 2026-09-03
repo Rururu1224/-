@@ -1,89 +1,63 @@
-# main.py
 import asyncio
 import logging
-from logging.handlers import RotatingFileHandler
 from datetime import datetime, timedelta, timezone
+from logging.handlers import RotatingFileHandler
 
-# 从你的 database 模块中引入模型和基础组件
-from database import AsyncSessionLocal, create_tables, KlineData, StrategySignal
-from crawler import CryptoCrawler
-from config import Config
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from config import Config
+from crawler import CryptoCrawler
+from database import AsyncSessionLocal, create_tables, KlineData
 from sqlalchemy.dialects.postgresql import insert
-from email_sender import send_email_report
+
+# 事件总线与核心服务
+from event_bus import event_bus
+from listeners import register_event_listeners
+from strategy_engine import register_strategy_listeners
 from hour import build_hourly_email_content
-
-# 🌟 导入单独文件中的每日汇总任务
 from daily_summary_task import run_daily_strategy_summary
-
-# 🌟 导入内存数据总线 (DataStore)
 from core.store import store
 
-# 确保路径正确
-try:
-    from strategies.init import run_all_strategies
-except ImportError:
-    async def run_all_strategies(ex, symbol):
-        return []
+# WebSocket 与币种生命周期管理器
+from ws_client import ws_client
+from symbol_manager import symbol_manager
 
-# ======================== 关闭数据库刷屏日志 ========================
+# ==================== 配置全局日志 ====================
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+if not logger.handlers:
+    formatter = logging.Formatter('%(asctime)s - [%(levelname)s] - %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
+
+    # 1. 控制台输出
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+    logger.addHandler(stream_handler)
+
+    # 2. 文件输出
+    file_handler = RotatingFileHandler('crypto_monitor.log', maxBytes=10 * 1024 * 1024, backupCount=5, encoding='utf-8')
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+
 logging.getLogger('sqlalchemy').setLevel(logging.CRITICAL)
-logging.getLogger('sqlalchemy.engine').setLevel(logging.CRITICAL)
 
-# ======================== 日志配置 ========================
-file_handler = RotatingFileHandler(
-    "crypto_monitor.log",
-    maxBytes=50 * 1024 * 1024,
-    backupCount=5,
-    encoding="utf-8"
-)
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    handlers=[file_handler, logging.StreamHandler()]
-)
-
-# 🌟 全局唯一化 Crawler 实例
 crawler_instance = CryptoCrawler()
 
 
-# ======================== 📬 收件人精准动态读取模块 ========================
-
 def get_hourly_to_emails():
-    """【纯动态对齐】安全读取整点大盘报表的收件人列表"""
     try:
         emails = getattr(Config, "TO_EMAIL_HOURLY", [])
-
         if isinstance(emails, list):
             return [str(e).strip() for e in emails if str(e).strip()]
-
         if isinstance(emails, str):
             return [e.strip() for e in emails.replace("，", ",").split(",") if e.strip()]
-
     except Exception as e:
         logging.error(f"❌ 动态解析小时级邮件收件人失败: {e}")
     return []
 
 
-def get_strategy_to_emails():
-    """【纯动态对齐】安全读取策略买卖信号警报的收件人列表"""
-    try:
-        emails = getattr(Config, "TO_EMAIL_STRATEGY", [])
-
-        if isinstance(emails, list):
-            return [str(e).strip() for e in emails if str(e).strip()]
-
-        if isinstance(emails, str):
-            return [e.strip() for e in emails.replace("，", ",").split(",") if e.strip()]
-
-    except Exception as e:
-        logging.error(f"❌ 动态解析策略信号邮件收件人失败: {e}")
-    return []
-
-
-# ======================== 任务 1：1分钟高频 K线爬取（双发：数据库 + 内存缓存） ========================
+# ======================== 任务 1：1分钟/小时级 K线抓取（落库+更新内存） ========================
 async def job():
-    logging.info("开始执行任务 → 爬取并同步K线数据（每分钟高频对齐）...")
+    logging.info("开始执行任务 → 爬取并同步K线数据...")
     if not crawler_instance.exchanges:
         await crawler_instance.init_exchanges()
 
@@ -110,10 +84,9 @@ async def job():
         kline_list.extend(data)
 
     if not kline_list:
-        logging.warning("❌ 本轮未同步到任何有效K线数据")
         return
 
-    # 🌟 1. 同步更新内存 DataStore (供策略层极速读取)
+    # 1. 更新内存 DataStore 的 K线缓存
     kline_grouped = {}
     for item in kline_list:
         group_key = (item["exchange"], item["symbol"], item["timeframe"])
@@ -122,9 +95,9 @@ async def job():
         kline_grouped[group_key].append(item)
 
     for (ex, sym, tf), klines in kline_grouped.items():
-        store.update_klines(ex, sym, tf, klines)
+        await store.update_klines(ex, sym, tf, klines)
 
-    # 🌟 2. 数据库持久化（供整点报表及 08:00 汇总统计查询）
+    # 2. 持久化至 PostgreSQL
     try:
         async with AsyncSessionLocal() as sess:
             mappings = [{
@@ -152,162 +125,97 @@ async def job():
             )
             await sess.execute(upsert_stmt, mappings)
             await sess.commit()
-        logging.info(f"✅ K线数据同步完成：内存已更新，数据库批量提交 {len(kline_list)} 条记录")
     except Exception as e:
-        logging.error(f"❌ K线同步入库发生严重故障: {str(e)}", exc_info=True)
+        logging.error(f"❌ K线同步入库异常: {str(e)}", exc_info=True)
 
 
-# ======================== 任务 2：20秒高频实时价格监控及策略扫描 (纯内存高性能版) ========================
-async def realtime_price_job():
-    logging.info("🚀 20秒高频实时价格监控及策略秒级扫描协程已独立启动 (内存总线模式)")
-    if not crawler_instance.exchanges:
-        await crawler_instance.init_exchanges()
-
-    while True:
-        logging.info("===== 新一轮20秒策略扫描循环开始 =====")
-        start_time = asyncio.get_event_loop().time()
-        try:
-            results = []
-            for ex in Config.EXCHANGES:
-                prices = await crawler_instance.fetch_all_realtime_prices(ex)
-                results.extend(prices)
-
-            # 🌟 关键改造：直接更新内存 DataStore，彻底取消数据库高频写操作
-            if results:
-                for res in results:
-                    store.update_price(res["exchange"], res["symbol"], res)
-
-            # 执行策略诊断（全从内存读，零 SQL 耗时）
-            triggered_count = 0
-            for ex in Config.EXCHANGES:
-                for symbol in Config.SYMBOLS.get(ex, []):
-                    try:
-                        hits = await run_all_strategies(ex, symbol)
-                        if hits:
-                            triggered_count += 1
-                            logging.info(f"🔥【策略触发捕捉成功】{ex} | {symbol} | {hits}")
-                    except Exception as e:
-                        logging.error(f"❌ 高频实时策略逻辑执行异常 {ex} {symbol}：{str(e)}")
-
-                    await asyncio.sleep(0)
-
-            logging.info(f"⚡ [20s轮询完成] 刷新内存价格 {len(results)} 个 | 触发信号 {triggered_count} 个")
-
-        except Exception as e:
-            logging.error(f"❌ 高频实时循环扫描出现故障: {e}", exc_info=True)
-
-        elapsed = asyncio.get_event_loop().time() - start_time
-        await asyncio.sleep(max(0.1, 20.0 - elapsed))
-
-
-# ======================== 任务 3：整点报告 ========================
+# ======================== 任务 2：整点报告任务 ========================
 async def hourly_report_job():
-    logging.info("⏰ 触发整点大盘多周期数据报表构建工作...")
+    logging.info("⏰ 触发整点大盘多周期数据报表构建...")
     try:
         hourly_content = await build_hourly_email_content()
         to_emails = get_hourly_to_emails()
 
-        logging.info(f"📬 正在下发整点大盘报表至: {to_emails}")
-        send_email_report("🔔 虚拟货币小时级涨跌报告", hourly_content, to_emails=to_emails)
-        logging.info("✅ 小时级报告邮件分发成功")
+        if hourly_content and to_emails:
+            await event_bus.publish("notification.email", {
+                "subject": "🔔 虚拟货币小时级涨跌报告",
+                "content": hourly_content,
+                "to_emails": to_emails
+            })
     except Exception as e:
-        logging.error(f"❌ 小时级大盘邮件构建或发送失败：{str(e)}", exc_info=True)
+        logging.error(f"❌ 小时级大盘邮件构建失败：{str(e)}", exc_info=True)
 
 
-# ======================== 任务 4：数据维护清理逻辑 ========================
-async def auto_clean_old_data_job():
-    logging.info("🧹 开始清理数据库历史沉淀 → 剔除 2 天前的旧信号记录")
+# ======================== 任务 3：WebSocket 长连接常驻服务 ========================
+async def start_ws_service(active_symbols: list):
+    """挂载并常驻运行 WebSocket 推流服务，传入全量币种"""
+    logging.info(f"⚡ 正在建立 WebSocket 毫秒级行情长连接 (共计 {len(active_symbols)} 个交易对)...")
     try:
-        from sqlalchemy import delete
-        two_days_ago = datetime.now(timezone.utc) - timedelta(days=2)
-
-        async with AsyncSessionLocal() as sess:
-            # 清理 2 天前的策略触发历史记录（RealtimePrice 不再落库，因此无需清理该表）
-            stmt_signal = delete(StrategySignal).where(StrategySignal.triggered_at < two_days_ago)
-            await sess.execute(stmt_signal)
-
-            await sess.commit()
-            logging.info(f"✅ 自动维护清理完成！旧的策略信号记录已成功删除。")
+        await ws_client.run_forever(active_symbols=active_symbols)
     except Exception as e:
-        logging.error(f"❌ 数据库自动清理维护作业失败：{str(e)}", exc_info=True)
+        logging.critical(f"❌ WebSocket 运行遇到不可恢复的终止异常: {e}", exc_info=True)
 
 
-# ======================== 定时任务调度配置 ========================
+# ======================== 调度与启动逻辑 ========================
 def start_scheduler():
-    # 使用北京时间时区配置 APScheduler，确保 hour=8 为北京时间 08:00
     tz_cn = timezone(timedelta(hours=8))
     scheduler = AsyncIOScheduler(timezone=tz_cn)
 
-    # 1. 每分钟高频抓取 K 线
-    scheduler.add_job(
-        job,
-        "cron",
-        minute="*",
-        misfire_grace_time=30,
-        max_instances=1
-    )
+    # 1. K线定时落库任务
+    scheduler.add_job(job, "cron", minute="*", misfire_grace_time=30, max_instances=1)
 
-    # 2. 整点大盘邮件（每小时第 3 分钟触发）
-    scheduler.add_job(
-        hourly_report_job,
-        "cron",
-        minute="3",
-        misfire_grace_time=300,
-        max_instances=1
-    )
+    # 2. 报表任务
+    scheduler.add_job(hourly_report_job, "cron", minute="3", misfire_grace_time=300, max_instances=1)
+    scheduler.add_job(run_daily_strategy_summary, "cron", hour="8", minute="0", misfire_grace_time=600, max_instances=1)
 
-    # 3. 每日凌晨 3 点数据清理任务
+    # 3. 币种上下架自动巡检（每 10 分钟运行一次）
     scheduler.add_job(
-        auto_clean_old_data_job,
-        "cron",
-        hour="3",
-        minute="0",
-        misfire_grace_time=600,
-        max_instances=1
-    )
-
-    # 4. 🌟 每日 08:00 策略汇总任务（完整保留）
-    scheduler.add_job(
-        run_daily_strategy_summary,
-        "cron",
-        hour="8",
-        minute="0",
-        misfire_grace_time=600,
+        symbol_manager.check_symbol_changes_job,
+        "interval",
+        minutes=10,
+        misfire_grace_time=60,
         max_instances=1
     )
 
     scheduler.start()
-    logging.info(f"✅ APScheduler 定时引擎启动完成：每日 08:00 策略汇总已挂载。")
 
 
-def validate_config():
-    for ex in Config.EXCHANGES:
-        if ex not in Config.SYMBOLS:
-            raise Exception(f"配置验证错误: 启用了交易所 '{ex}' 但未在其对应的 SYMBOLS 中设定需要监控的品种")
-
-
-# ======================== 主入口程序 ========================
 async def main():
-    validate_config()
     await create_tables()
 
-    # 启动定时任务调度器
+    # 🌟【第一步】初始化 SymbolManager 并进行全网全量币种首次巡检
+    logging.info("🔍 开始初始化币种管理器并巡检市场全量币种...")
+    await symbol_manager.init()
+    await symbol_manager.check_symbol_changes_job()
+
+    # 🌟【第二步】提取巡检到的全量 USDT 交易对并同步更新 Config
+    all_active_symbols = list(symbol_manager.active_symbols.get("binance", []))
+
+    if all_active_symbols:
+        Config.SYMBOLS["binance"] = all_active_symbols
+        logging.info(f"✅ 全网巡检成功！共锁定币安 USDT 交易对 {len(all_active_symbols)} 个。")
+    else:
+        all_active_symbols = Config.SYMBOLS.get("binance", [])
+        logging.warning(f"⚠️ 全网巡检未能获取币种，回退使用 binance.txt 默认配置 ({len(all_active_symbols)} 个)。")
+
+    # 🌟【第三步】注册事件驱动系统的监听器并启动定时任务
+    register_event_listeners()
+    register_strategy_listeners()
     start_scheduler()
 
-    # 将 20 秒高频抓取与扫描任务独立挂载至后台任务协程中运行（内存加速版）
-    asyncio.create_task(realtime_price_job())
+    # 🌟【第四步】将全量币种传递给 WebSocket 服务并挂载启动
+    asyncio.create_task(start_ws_service(all_active_symbols))
 
-    logging.info("🚀 虚拟货币大盘监控及精细化整点复盘系统（内存总线版）已安全挂起运行。")
+    logging.info(f"🚀 工业级事件驱动 & WebSocket 监控系统成功启动，正在监控全场 {len(all_active_symbols)} 个币种！")
 
-    # 优雅挂起
     stop_event = asyncio.Event()
-    await stop_event.wait()
+    try:
+        await stop_event.wait()
+    finally:
+        logging.info("🛑 系统正在安全关闭，释放网络连接资源...")
+        await ws_client.close()
+        await symbol_manager.close()
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        logging.info("程序已被用户手动终止退出。")
-    except Exception as e:
-        logging.critical(f"主运行程序发生致命崩溃：{e}", exc_info=True)
+    asyncio.run(main())

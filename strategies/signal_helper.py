@@ -198,4 +198,4 @@ async def send_signal_email(exchange: str, symbol: str, strategy_name: str, pric
         to_list = [str(emails_cfg).strip()]
 
     if to_list:
-        send_email_report(subject, html_content, to_emails=to_list)
+        await asyncio.to_thread(send_email_report, subject, html_content, to_emails=to_list)
